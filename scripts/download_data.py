@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download the hackaTUM Task 1 dataset from the LRZ mirror."""
+"""Download and extract the hackaTUM Task 1 dataset from the LRZ mirror."""
 
 import fcntl
 import ssl
@@ -8,6 +8,7 @@ import time
 from http.client import HTTPException
 from os import SEEK_END
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from urllib.request import Request, urlopen
 from zipfile import BadZipFile, ZipFile, is_zipfile
@@ -61,22 +62,13 @@ def fetch(output: BinaryIO) -> None:
         print("\r100% downloaded. Checking the ZIP archive.", flush=True)
 
 
-def main() -> None:
+def download() -> None:
     if ARCHIVE.is_file():
         print(f"Already downloaded to {ARCHIVE}")
         return
 
-    ARCHIVE.parent.mkdir(parents=True, exist_ok=True)
     partial = ARCHIVE.with_suffix(".zip.part")
     with partial.open("a+b") as output:
-        try:
-            fcntl.flock(output, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise OSError("Another download is already running.") from error
-        if ARCHIVE.is_file():
-            partial.unlink(missing_ok=True)
-            return
-
         if not is_zipfile(output):
             fetch(output)
         with ZipFile(output) as archive:
@@ -88,10 +80,36 @@ def main() -> None:
     print(f"Downloaded to {ARCHIVE}")
 
 
+def extract(destination: Path) -> None:
+    print(f"Extracting to {destination}", flush=True)
+    with TemporaryDirectory(prefix=f".{destination.name}-", dir=destination.parent) as staging:
+        with ZipFile(ARCHIVE) as archive:
+            archive.extractall(staging)
+        (Path(staging) / destination.name).rename(destination)
+    print(f"Extracted to {destination}")
+
+
+def main() -> None:
+    destination = ARCHIVE.with_suffix("")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.with_suffix(".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise OSError("Dataset setup is already running.") from error
+
+        if destination.is_dir():
+            print(f"Already extracted to {destination}")
+            return
+
+        download()
+        extract(destination)
+
+
 if __name__ == "__main__":
     try:
         main()
     except (BadZipFile, HTTPException, OSError, ValueError) as error:
-        sys.exit(f"\nDownload failed: {error}")
+        sys.exit(f"\nDataset setup failed: {error}")
     except KeyboardInterrupt:
-        sys.exit("\nDownload interrupted. Rerun the script to resume.")
+        sys.exit("\nDataset setup interrupted. Rerun the script to continue.")
