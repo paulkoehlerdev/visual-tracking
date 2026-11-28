@@ -78,6 +78,18 @@ ifeq ($(shell uname -s),Darwin)
 ifeq ($(shell pkg-config --exists opencv4 2>/dev/null && echo yes),)
 export PKG_CONFIG_PATH := $(shell brew --prefix opencv@4 2>/dev/null)/lib/pkgconfig$(if $(PKG_CONFIG_PATH),:$(PKG_CONFIG_PATH))
 endif
+# The opencv crate prefers opencv5.pc when Homebrew's `opencv` (5.x) is installed next to opencv@4.
+export OPENCV_PKGCONFIG_NAME ?= opencv4
+# Newer Command Line Tools ship libc++ only inside the SDK, so `c++` and the binding generator
+# cannot find <type_traits>. Add the SDK's libc++ headers and use Apple's matching libclang.
+ifneq ($(shell printf '\043include <type_traits>\n' | c++ -x c++ -std=c++17 -fsyntax-only - 2>/dev/null && echo ok),ok)
+MACOS_LIBCXX := $(shell xcrun --show-sdk-path 2>/dev/null)/usr/include/c++/v1
+export CXXFLAGS := -I$(MACOS_LIBCXX)$(if $(CXXFLAGS), $(CXXFLAGS))
+export OPENCV_CLANG_ARGS := -I$(MACOS_LIBCXX)$(if $(OPENCV_CLANG_ARGS), $(OPENCV_CLANG_ARGS))
+ifneq ($(wildcard /Library/Developer/CommandLineTools/usr/lib/libclang.dylib),)
+export LIBCLANG_PATH ?= /Library/Developer/CommandLineTools/usr/lib
+endif
+endif
 endif
 
 .DEFAULT_GOAL := help
