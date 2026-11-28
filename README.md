@@ -42,6 +42,34 @@ For new recordings, use the header `timestamp_ms,right_timestamp_ms` in `timesta
 
 After camera registration, the tracker estimates a constant offset from visual rotations within a ±60 ms search range. It reports the offset as the value added to a camera timestamp to query the IMU. Once it finds an identifiable offset, the same alignment and rate-bias correction apply to bundle adjustment and pose filling. IMU timestamps must be strictly increasing. Gyro constraints stop at a sample gap longer than 2.5 times the median IMU interval.
 
+## Benchmark with make
+
+Run `make` to list the targets. `make bench` builds the tracker, runs it on the labeled recordings in `data/dataset_extracted` and writes the outputs to `data/results/SEQ`. A progress line shows the overall bar, the elapsed time, the ETA and the tracker's current stage. Each finished recording prints its runtime and errors. At the end a Markdown table lists runtime, mean, max and RMSE errors and scale per recording, with means, and the run saves it to `data/results/report.md`.
+
+```sh
+make bench                                   # seq01–seq10
+make bench 1 2 3                             # seq01, seq02, seq03
+make bench 4-7 OUT=data/results/exp1 TRACK_FLAGS=--refine-radial-distortion
+make bench-all                               # all 20; unlabeled recordings get runtime only
+make report 1-10 OUT=results/ensemble        # table for existing outputs, without re-running
+make view 3                                  # open the viewer, tracking seq03 first if needed
+make view 1 2 3                              # one viewer window per recording
+```
+
+Give the recordings as words after the target: numbers (`3`), ranges (`4-7`), comma lists (`1,5,9`), names (`seq04`) or `labeled`, `unlabeled` and `all`. Without them `bench` and `report` use `SEQS` (default `labeled`) and `view` uses `SEQ` (default `1`). Each tracker log is kept in `OUT/SEQ/track.log`, and `VERBOSE=1` streams it instead of the progress line.
+
+## Submission
+
+The challenge asks for a `trajectory.txt` for each of the ten recordings issued without one (seq11–seq20). Each file needs one line per video frame, in the same order and with the same timestamps as that recording's `timestamps.csv`. Each line is `timestamp_ms tx ty tz qx qy qz qw`, with translation in meters and the quaternion in x, y, z, w order.
+
+```sh
+make submit                                  # track seq11–seq20, check them, write data/submission.zip
+make submit 13                               # re-track only seq13, then check and zip all ten again
+make submit FROM=results/ensemble            # check and zip existing outputs instead of tracking
+```
+
+`make results` does the same as `make submit`. The tracker outputs go to `data/submission/SEQ`. The check confirms that every file has one pose per frame, matching timestamps within 1 µs, eight finite numbers per line and a unit quaternion. The zip is written only if all ten files pass, and it holds `seqNN/trajectory.txt` for each recording. The challenge slides don't say how to hand the files in.
+
 ## View a reconstruction
 
 ```sh
