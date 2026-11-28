@@ -16,6 +16,8 @@ use super::{
     ui::{CANVAS, MUTED, OBSERVED, Typography, fill},
 };
 
+pub(super) const CAMERA_FILES: [&str; 2] = ["left.mp4", "right.mp4"];
+
 pub(super) struct Feed {
     recording: PathBuf,
     frame_count: usize,
@@ -51,8 +53,7 @@ impl Feed {
         const PADDING: f32 = 14.0;
 
         let streams = self.streams.get_or_insert_with(|| {
-            ["left.mp4", "right.mp4"]
-                .map(|file| Stream::open(self.recording.join(file), self.frame_count))
+            CAMERA_FILES.map(|file| Stream::open(self.recording.join(file), self.frame_count))
         });
         let aspect = image_size.x / image_size.y;
         let max_height = (area.h - GAP) * 0.5 - LABEL - PADDING;

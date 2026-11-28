@@ -10,6 +10,10 @@ use macroquad::prelude::*;
 
 use super::scene::world;
 
+// Stay below Macroquad's per-draw-call vertex and index limits.
+const POINTS_PER_MESH: usize = 800;
+const VERTICES_PER_POINT: usize = 4;
+
 pub(super) struct Point {
     pub position: Vec3,
     color: [u8; 3],
@@ -17,7 +21,7 @@ pub(super) struct Point {
 
 impl Point {
     pub fn vertex(&self) -> (Vec3, [u8; 4]) {
-        let [r, g, b] = self.color.map(|value| 72 + value / 2);
+        let [r, g, b] = self.color;
         (self.position, [r, g, b, 255])
     }
 }
@@ -80,11 +84,10 @@ fn parse(reader: impl BufRead) -> Result<Vec<Point>> {
 }
 
 pub(super) fn meshes<T>(points: &[T], vertex: impl Fn(&T) -> (Vec3, [u8; 4])) -> Vec<Mesh> {
-    // Stay below Macroquad's per-draw-call vertex and index limits.
     points
-        .chunks(800)
+        .chunks(POINTS_PER_MESH)
         .map(|chunk| {
-            let mut vertices = Vec::with_capacity(chunk.len() * 4);
+            let mut vertices = Vec::with_capacity(chunk.len() * VERTICES_PER_POINT);
             let mut indices = Vec::with_capacity(chunk.len() * 6);
             for point in chunk {
                 let start = vertices.len() as u16;
@@ -106,6 +109,16 @@ pub(super) fn meshes<T>(points: &[T], vertex: impl Fn(&T) -> (Vec3, [u8; 4])) ->
             }
         })
         .collect()
+}
+
+pub(super) fn recolor(meshes: &mut [Mesh], colors: &[(usize, [u8; 3])]) {
+    for &(landmark, [r, g, b]) in colors {
+        let mesh = &mut meshes[landmark / POINTS_PER_MESH];
+        let start = landmark % POINTS_PER_MESH * VERTICES_PER_POINT;
+        for vertex in &mut mesh.vertices[start..start + VERTICES_PER_POINT] {
+            vertex.color = [r, g, b, 255];
+        }
+    }
 }
 
 pub(super) fn material(depth_write: bool) -> Result<Material> {
@@ -162,4 +175,29 @@ pub(super) fn draw(meshes: &[Mesh], material: &Material, viewport: Vec2, diamete
         draw_mesh(mesh);
     }
     gl_use_default_material();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recolor_updates_every_vertex_of_the_requested_landmark() {
+        let base = [40, 40, 40, 255];
+        let mut meshes = meshes(&vec![Vec3::ZERO; POINTS_PER_MESH + 2], |&p| (p, base));
+        recolor(&mut meshes, &[(POINTS_PER_MESH, [100, 120, 140])]);
+
+        assert!(meshes[0].vertices.iter().all(|vertex| vertex.color == base));
+        let vertices = &meshes[1].vertices;
+        assert!(
+            vertices[..VERTICES_PER_POINT]
+                .iter()
+                .all(|vertex| vertex.color == [100, 120, 140, 255])
+        );
+        assert!(
+            vertices[VERTICES_PER_POINT..]
+                .iter()
+                .all(|vertex| vertex.color == base)
+        );
+    }
 }

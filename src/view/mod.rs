@@ -1,10 +1,14 @@
 mod cloud;
 mod highlight;
+mod point_color;
 mod scene;
 mod ui;
 mod video;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::TryRecvError,
+};
 
 use anyhow::Result;
 use macroquad::prelude::*;
@@ -188,7 +192,8 @@ async fn display(scene: Scene, recording: PathBuf) {
                 std::process::exit(1);
             }
         };
-    let points = cloud::meshes(&scene.points, cloud::Point::vertex);
+    let mut points = cloud::meshes(&scene.points, cloud::Point::vertex);
+    let mut source_colors = point_color::load(&scene, recording.clone());
     let ty = match Typography::load() {
         Ok(ty) => ty,
         Err(error) => {
@@ -256,6 +261,13 @@ async fn display(scene: Scene, recording: PathBuf) {
         let view = layout.view;
         orbit.update(mouse, view, !resizing && !layout.over_controls(mouse));
         playback.update(&scene, &layout.timeline, mouse, clicked);
+        while let Some(receive) = &source_colors {
+            match receive.try_recv() {
+                Ok(colors) => cloud::recolor(&mut points, &colors),
+                Err(TryRecvError::Disconnected) => source_colors = None,
+                Err(TryRecvError::Empty) => break,
+            }
+        }
         feed.poll();
         let frame = scene.frame_at(playback.seconds);
         let observations = scene
