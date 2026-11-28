@@ -10,9 +10,8 @@ use anyhow::{Context, Result, ensure};
 use image::Pixel;
 use macroquad::prelude::*;
 
-use crate::observations::LandmarkObservation;
-
 use super::{
+    highlight::FrameHighlights,
     scene::{LEFT, RIGHT},
     ui::{CANVAS, MUTED, OBSERVED, Typography, fill},
 };
@@ -44,7 +43,7 @@ impl Feed {
         area: Rect,
         frame: usize,
         image_size: Vec2,
-        observations: &[LandmarkObservation],
+        highlights: FrameHighlights<'_>,
         grayscale: bool,
     ) {
         const LABEL: f32 = 21.0;
@@ -72,12 +71,30 @@ impl Feed {
             if let Some(image) =
                 stream.draw(ty, Rect::new(x, y + LABEL, width, height), frame, grayscale)
             {
-                for row in observations {
-                    if let Some([x, y]) = row.pixel(side)
+                for observation in highlights.observations {
+                    if let Some(([x, y], opacity)) =
+                        observation.pixel(side, highlights.playback_time)
+                        && opacity > 0.0
                         && let Some(point) = video_point(vec2(x, y), image_size, image)
                     {
-                        draw_circle(point.x, point.y, 2.6, CANVAS);
-                        draw_circle(point.x, point.y, 1.65, OBSERVED);
+                        draw_circle(
+                            point.x,
+                            point.y,
+                            2.6,
+                            Color {
+                                a: opacity,
+                                ..CANVAS
+                            },
+                        );
+                        draw_circle(
+                            point.x,
+                            point.y,
+                            1.65,
+                            Color {
+                                a: opacity,
+                                ..OBSERVED
+                            },
+                        );
                     }
                 }
             }

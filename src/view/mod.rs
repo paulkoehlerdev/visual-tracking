@@ -1,4 +1,5 @@
 mod cloud;
+mod highlight;
 mod scene;
 mod ui;
 mod video;
@@ -9,6 +10,7 @@ use anyhow::Result;
 use macroquad::prelude::*;
 
 use self::{
+    highlight::FrameHighlights,
     scene::{Scene, Strokes},
     ui::{Action, CANVAS, Layout, OBSERVED, Sidebar, Timeline, Typography, WINDOW},
     video::Feed,
@@ -178,13 +180,14 @@ impl Orbit {
 }
 
 async fn display(scene: Scene, recording: PathBuf) {
-    let material = match cloud::material() {
-        Ok(material) => material,
-        Err(error) => {
-            eprintln!("Cannot initialize point rendering: {error:#}");
-            std::process::exit(1);
-        }
-    };
+    let (material, highlight_material) =
+        match cloud::material(true).and_then(|material| Ok((material, cloud::material(false)?))) {
+            Ok(materials) => materials,
+            Err(error) => {
+                eprintln!("Cannot initialize point rendering: {error:#}");
+                std::process::exit(1);
+            }
+        };
     let points = cloud::meshes(&scene.points, cloud::Point::vertex);
     let ty = match Typography::load() {
         Ok(ty) => ty,
@@ -260,10 +263,21 @@ async fn display(scene: Scene, recording: PathBuf) {
             .as_ref()
             .filter(|_| layers.cloud)
             .map_or(&[][..], |rows| rows[frame].as_slice());
-        if selection != Some((frame, layers.cloud)) {
-            selection = Some((frame, layers.cloud));
-            highlights = cloud::meshes(observations, |row| {
-                (scene.points[row.landmark_index].position, OBSERVED.into())
+        let playback_time = playback.playing.then_some(playback.seconds);
+        let highlight_frame = FrameHighlights {
+            observations,
+            playback_time,
+        };
+        let highlight_selection = (frame, layers.cloud, playback_time);
+        if selection != Some(highlight_selection) {
+            selection = Some(highlight_selection);
+            highlights = cloud::meshes(observations, |observation| {
+                let position = scene.points[observation.measurement.landmark_index].position;
+                let color = Color {
+                    a: observation.opacity(playback_time),
+                    ..OBSERVED
+                };
+                (position, color.into())
             });
         }
 
@@ -285,7 +299,7 @@ async fn display(scene: Scene, recording: PathBuf) {
         }
         scene.draw(&camera, view.h, frame, layers.cameras, &mut strokes);
         if !highlights.is_empty() {
-            cloud::draw(&highlights, &material, viewport, 5.4);
+            cloud::draw(&highlights, &highlight_material, viewport, 5.4);
         }
 
         set_default_camera();
@@ -295,7 +309,7 @@ async fn display(scene: Scene, recording: PathBuf) {
                 area,
                 frame,
                 scene.image_size,
-                observations,
+                highlight_frame,
                 layers.grayscale,
             );
         }

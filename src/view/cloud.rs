@@ -5,6 +5,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation};
 use macroquad::prelude::*;
 
 use super::scene::world;
@@ -107,7 +108,7 @@ pub(super) fn meshes<T>(points: &[T], vertex: impl Fn(&T) -> (Vec3, [u8; 4])) ->
         .collect()
 }
 
-pub(super) fn material() -> Result<Material> {
+pub(super) fn material(depth_write: bool) -> Result<Material> {
     Ok(load_material(
         ShaderSource::Glsl {
             vertex: r#"#version 100
@@ -137,8 +138,15 @@ pub(super) fn material() -> Result<Material> {
         },
         MaterialParams {
             pipeline_params: PipelineParams {
-                depth_write: true,
+                depth_write,
                 depth_test: Comparison::LessOrEqual,
+                color_blend: (!depth_write).then(|| {
+                    BlendState::new(
+                        Equation::Add,
+                        BlendFactor::Value(BlendValue::SourceAlpha),
+                        BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                    )
+                }),
                 ..Default::default()
             },
             uniforms: vec![UniformDesc::new("point_scale", UniformType::Float2)],

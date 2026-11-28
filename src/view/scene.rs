@@ -10,7 +10,10 @@ use crate::{
     score::{self, Pose},
 };
 
-use super::cloud::{self, Point};
+use super::{
+    cloud::{self, Point},
+    highlight::{self, Observation},
+};
 
 pub(super) const PATH: Color = color_u8!(170, 190, 255, 255);
 pub(super) const LEFT: Color = color_u8!(103, 214, 181, 255);
@@ -26,7 +29,7 @@ pub(super) struct Frame {
 pub(super) struct Scene {
     pub frames: Vec<Frame>,
     pub points: Vec<Point>,
-    pub observations: Option<Vec<Vec<LandmarkObservation>>>,
+    pub observations: Option<Vec<Vec<Observation>>>,
     pub image_size: Vec2,
     pub name: String,
     pub view_basis: Mat3,
@@ -75,14 +78,16 @@ impl Scene {
                 && frame.right.is_finite()),
             "trajectory is outside the viewer's numeric range"
         );
+        let observations = observations.map(|rows| highlight::prepare(rows, &frames, points.len()));
         let (center, radius) = bounds(&frames, &points);
         let (rig_center, rig_radius) = bounds(&frames, &[]);
         ensure!(
             center.is_finite() && radius.is_finite(),
             "scene is outside the viewer's numeric range"
         );
-        let name = output
+        let name = recording
             .file_name()
+            .or_else(|| output.file_name())
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| recording.display().to_string());
         Ok(Self {
