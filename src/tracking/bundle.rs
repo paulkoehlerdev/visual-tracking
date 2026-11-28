@@ -258,6 +258,8 @@ pub(super) fn adjust(
     gyro: &[GyroEdge],
     refine_radial_distortion: bool,
 ) -> Result<BundleCalibration> {
+    // Let the sparse Cholesky use every core; its dense supernodes dominate each solve.
+    faer::set_global_parallelism(faer::Par::rayon(0));
     let Some(estimate) = fit(
         calibration,
         poses,
