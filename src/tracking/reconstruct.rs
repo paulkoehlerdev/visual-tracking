@@ -14,6 +14,12 @@ pub(super) struct Reconstruction {
     pub landmarks: Vec<Landmark>,
 }
 
+struct InitialMap {
+    poses: Vec<Option<Pose>>,
+    points: Vec<Option<Point3<f64>>>,
+    registered: usize,
+}
+
 pub(super) fn run(
     calibration: &Calibration,
     frame_count: usize,
@@ -36,71 +42,23 @@ pub(super) fn run(
         "too few verified stereo tracks to initialize a reconstruction"
     );
     let matrices = [calibration.left.matrix()?, calibration.right.matrix()?];
-    let mut poses = vec![None; frame_count];
-    let mut points = vec![None; tracks.len()];
-    let mut support = vec![[0; 2]; frame_count];
-    let mut attempted = vec![[0; 2]; frame_count];
-    poses[seed] = Some(Pose::identity());
-    let mut last = seed;
-    let mut registered = 1;
-
-    loop {
-        for &(id, index) in &frames[last] {
-            let track = &tracks[id];
-            let stereo_point = stereo(calibration, &track[index]);
-            if points[id].is_some() {
-                if stereo_point.is_some() {
-                    // A new stereo anchor can improve correspondences without adding any.
-                    for observation in nearby_observations(track, last) {
-                        attempted[observation.frame] = [0; 2];
-                    }
-                }
-                continue;
-            }
-            let point = stereo_point
-                .map(|local| poses[last].unwrap() * local)
-                .or_else(|| fit_point(calibration, &poses, track));
-            if let Some(point) = point {
-                points[id] = Some(point);
-                for observation in track {
-                    for (side, pixel) in observation.pixels.iter().enumerate() {
-                        support[observation.frame][side] += usize::from(pixel.is_some());
-                    }
-                }
-            }
+    let mut map = register_poses(calibration, &matrices, &tracks, &frames, seed, false)?;
+    if map.poses.iter().zip(&frames).any(|(pose, observations)| {
+        pose.is_none() && observations.len() >= vision::MIN_POSE_INLIERS
+    }) {
+        eprintln!("Retrying pose registration with nearby stereo landmarks");
+        // Start at the same seed so improved correspondences can guide the entire reconstruction.
+        match register_poses(calibration, &matrices, &tracks, &frames, seed, true) {
+            Ok(retry) if retry.registered > map.registered => map = retry,
+            Ok(_) => {}
+            Err(error) => eprintln!("Nearby stereo registration failed: {error:#}"),
         }
-
-        let mut next = None;
-        while let Some(frame) = (0..frame_count)
-            .filter(|&frame| {
-                poses[frame].is_none()
-                    && support[frame] != attempted[frame]
-                    && strongest(support[frame]) >= vision::MIN_POSE_INLIERS
-            })
-            .max_by_key(|&frame| (strongest(support[frame]), std::cmp::Reverse(frame)))
-        {
-            attempted[frame] = support[frame];
-            let observations: Vec<_> = frames[frame]
-                .iter()
-                .filter_map(|&(id, index)| {
-                    let point = points[id]?;
-                    let track = &tracks[id];
-                    let point =
-                        nearby_stereo_point(calibration, &poses, track, frame).unwrap_or(point);
-                    Some((point, track[index]))
-                })
-                .collect();
-            if let Some(pose) = register(calibration, &matrices, &observations)? {
-                poses[frame] = Some(pose);
-                next = Some(frame);
-                break;
-            }
-        }
-
-        let Some(frame) = next else { break };
-        last = frame;
-        registered += 1;
     }
+    let InitialMap {
+        mut poses,
+        points,
+        registered,
+    } = map;
     ensure!(
         registered >= 2,
         "the match graph could not register a second stereo timestamp"
@@ -161,6 +119,96 @@ pub(super) fn run(
         })
         .collect();
     Ok(Reconstruction { poses, landmarks })
+}
+
+fn register_poses(
+    calibration: &Calibration,
+    matrices: &[Mat; 2],
+    tracks: &[Vec<Observation>],
+    frames: &[Vec<(usize, usize)>],
+    seed: usize,
+    use_nearby_stereo: bool,
+) -> Result<InitialMap> {
+    let frame_count = frames.len();
+    let mut poses = vec![None; frame_count];
+    let mut points = vec![None; tracks.len()];
+    let mut support = vec![[0; 2]; frame_count];
+    let mut attempted = vec![[0; 2]; frame_count];
+    let mut new_stereo_support = vec![false; frame_count];
+    poses[seed] = Some(Pose::identity());
+    let mut last = seed;
+    let mut registered = 1;
+
+    loop {
+        for &(id, index) in &frames[last] {
+            let track = &tracks[id];
+            if points[id].is_some() {
+                if use_nearby_stereo && stereo(calibration, &track[index]).is_some() {
+                    // A new stereo anchor can improve correspondences without adding any.
+                    for observation in nearby_observations(track, last) {
+                        new_stereo_support[observation.frame] = true;
+                    }
+                }
+                continue;
+            }
+            let point = stereo(calibration, &track[index])
+                .map(|local| poses[last].unwrap() * local)
+                .or_else(|| fit_point(calibration, &poses, track));
+            if let Some(point) = point {
+                points[id] = Some(point);
+                for observation in track {
+                    for (side, pixel) in observation.pixels.iter().enumerate() {
+                        support[observation.frame][side] += usize::from(pixel.is_some());
+                    }
+                }
+            }
+        }
+
+        let mut next = None;
+        while let Some(frame) = (0..frame_count)
+            .filter(|&frame| {
+                poses[frame].is_none()
+                    && (support[frame] != attempted[frame] || new_stereo_support[frame])
+                    && strongest(support[frame]) >= vision::MIN_POSE_INLIERS
+            })
+            .max_by_key(|&frame| {
+                (
+                    support[frame] != attempted[frame],
+                    strongest(support[frame]),
+                    std::cmp::Reverse(frame),
+                )
+            })
+        {
+            attempted[frame] = support[frame];
+            new_stereo_support[frame] = false;
+            let observations: Vec<_> = frames[frame]
+                .iter()
+                .filter_map(|&(id, index)| {
+                    let mut point = points[id]?;
+                    let track = &tracks[id];
+                    if use_nearby_stereo {
+                        point =
+                            nearby_stereo_point(calibration, &poses, track, frame).unwrap_or(point);
+                    }
+                    Some((point, track[index]))
+                })
+                .collect();
+            if let Some(pose) = register(calibration, matrices, &observations)? {
+                poses[frame] = Some(pose);
+                next = Some(frame);
+                break;
+            }
+        }
+
+        let Some(frame) = next else { break };
+        last = frame;
+        registered += 1;
+    }
+    Ok(InitialMap {
+        poses,
+        points,
+        registered,
+    })
 }
 
 fn strongest(counts: [usize; 2]) -> usize {
