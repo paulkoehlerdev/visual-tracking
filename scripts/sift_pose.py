@@ -28,7 +28,7 @@ _REFERENCE_FRAME_INTERVAL = 10
 
 @dataclass(frozen=True, slots=True)
 class RigTrajectory:
-    """One pose per stereo frame at the optical midpoint, relative to the first pose."""
+    """Left-camera poses relative to the first left-camera frame."""
 
     timestamp_ms: FloatArray
     world_from_rig: FloatArray
@@ -135,10 +135,7 @@ def estimate_camera_poses(
             previous, previous_points = frame, target_points
             break
 
-    # Shift each pose to the midpoint and place the world origin at its initial position.
-    world_from_rig = world_from_left.copy()
-    world_from_rig[:, :3, 3] += (world_from_left[:, :3, :3] - np.eye(3)) @ calibration.midpoint_in_left
-    return RigTrajectory(timestamps, world_from_rig, inlier_count)
+    return RigTrajectory(timestamps, world_from_left, inlier_count)
 
 
 def _triangulate_stereo(

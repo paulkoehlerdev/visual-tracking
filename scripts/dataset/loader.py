@@ -80,7 +80,7 @@ class DatasetLoader:
         return self._timestamps
 
     def get_trajectory(self) -> NDArray[np.float64] | None:
-        """Return pose rows (timestamp_ms, tx, ty, tz, qx, qy, qz, qw), or None."""
+        """Return left-camera pose rows (timestamp_ms, tx, ty, tz, qx, qy, qz, qw), or None."""
         return self._trajectory
 
     def get_imu(self) -> pd.DataFrame:
