@@ -1,12 +1,11 @@
 use anyhow::Result;
 use nalgebra::{Point3 as Point3d, Translation3, UnitQuaternion, Vector3};
 use opencv::{
-    calib3d,
     core::{self, Mat, Point2f, Point3d as CvPoint3d, TermCriteria, Vector, no_array},
     prelude::*,
 };
 
-use super::Pose;
+use super::{Pose, geometry};
 
 pub(super) const MIN_POSE_INLIERS: usize = 8;
 
@@ -26,7 +25,7 @@ pub(super) fn pnp(
     let mut rotation = Mat::default();
     let mut translation = Mat::default();
     let mut inliers = Vector::<i32>::new();
-    let valid = calib3d::solve_pnp_ransac(
+    let valid = geometry::solve_pnp_ransac(
         &objects,
         &pixels,
         camera,
@@ -38,7 +37,7 @@ pub(super) fn pnp(
         5.0,
         0.995,
         &mut inliers,
-        calib3d::SOLVEPNP_EPNP,
+        geometry::SOLVEPNP_EPNP,
     )?;
     if !valid || inliers.len() < MIN_POSE_INLIERS || inliers.len() * 3 < points.len() {
         return Ok(None);
@@ -52,7 +51,7 @@ pub(super) fn pnp(
         .iter()
         .map(|i| pixels.get(i as usize))
         .collect::<opencv::Result<_>>()?;
-    calib3d::solve_pnp_refine_lm(
+    geometry::solve_pnp_refine_lm(
         &object_inliers,
         &pixel_inliers,
         camera,

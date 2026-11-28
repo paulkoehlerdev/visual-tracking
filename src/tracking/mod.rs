@@ -20,6 +20,13 @@ use nalgebra::{Point3, Translation3, UnitQuaternion};
 use opencv::core::{self, Mat, Point2f};
 use rayon::prelude::*;
 
+opencv::opencv_branch_5! {
+    use opencv::geometry::{self, find_homography_1 as find_homography};
+}
+opencv::not_opencv_branch_5! {
+    use opencv::calib3d::{self as geometry, find_homography};
+}
+
 use crate::{
     calibration::Calibration,
     observations::{self, LandmarkObservation},

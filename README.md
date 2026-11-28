@@ -49,11 +49,11 @@ cargo run --release --locked --no-default-features --features viewer --bin view 
     data/results/seq01 /path/to/dataset_extracted/seq01
 ```
 
-Pass the tracker output directory and the corresponding recording directory. The viewer uses the recording's `calibration.json` to draw the selected frame's left and right camera frustums along the estimated trajectory. The camera pair is synchronized with both recorded camera feeds. Use the **Video** button to show or hide the feeds. The 3D view runs without OpenCV. Video playback uses FFmpeg on `PATH`.
+Pass the tracker output directory and the corresponding recording directory. The viewer uses the recording's `calibration.json` to draw the selected frame's left and right camera frustums along the estimated trajectory. The camera pair is synchronized with both recorded camera feeds. Use **Video** to show or hide the feeds, and drag the grip between the feeds and the 3D view to resize the sidebar. The 3D view runs without OpenCV. Video playback uses FFmpeg on `PATH`.
 
-Drag to orbit, right-drag to pan, and scroll to zoom. Use **Fit rig** (**F**) to zoom in on the path and cameras, or **Fit scene** (**R**) for the full view. Drag the timeline to scrub, use the arrow keys to step by one frame, and press **Space** to play or pause.
+Drag to orbit, right-drag to pan, and scroll to zoom. The viewer opens in **Fit scene** (**R**), looking along the first left camera’s optical axis. Use **Fit rig** (**F**) to frame the path and cameras. Drag the timeline to scrub, use the arrow keys to step by one frame, and press **Space** to play or pause.
 
-Yellow marks connect the selected frame's measured pixels to their landmarks in the 3D cloud. The viewer can also open older results and show their SIFT subset when available.
+Yellow marks connect the selected frame's measured pixels to their landmarks in the 3D cloud. Use **Point cloud** to hide or show the landmarks and their yellow overlays.
 
 ## Score two files
 

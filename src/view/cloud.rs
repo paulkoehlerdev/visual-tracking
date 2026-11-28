@@ -16,8 +16,8 @@ pub(super) struct Point {
 
 impl Point {
     pub fn vertex(&self) -> (Vec3, [u8; 4]) {
-        let [r, g, b] = self.color.map(|value| 80 + value / 2);
-        (self.position, [r, g, b.saturating_add(22), 255])
+        let [r, g, b] = self.color.map(|value| 72 + value / 2);
+        (self.position, [r, g, b, 255])
     }
 }
 
