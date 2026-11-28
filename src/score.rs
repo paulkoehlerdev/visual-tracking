@@ -1,7 +1,9 @@
 use std::{fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
-use nalgebra::{Isometry3, Matrix3, Matrix4, Quaternion, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{
+    Isometry3, Matrix3, Matrix4, Quaternion, Rotation3, Translation3, UnitQuaternion, Vector3,
+};
 
 pub type Pose = Isometry3<f64>;
 
@@ -22,6 +24,19 @@ pub struct Errors {
     pub position_scale_factor: Option<f64>,
     pub mean_orientation_deg: f64,
     pub rmse_orientation_deg: f64,
+}
+
+pub struct FrameError {
+    pub timestamp_ms: f64,
+    pub position_m: f64,
+    pub orientation_deg: f64,
+}
+
+pub struct Comparison {
+    pub errors: Errors,
+    pub frames: Vec<FrameError>,
+    /// Maps reference positions into the estimate's coordinate system using the scoring fit.
+    pub reference_to_estimate: Pose,
 }
 
 pub fn read(path: &Path) -> Result<Vec<Sample>> {
@@ -92,6 +107,11 @@ fn parse_row(samples: &mut Vec<Sample>, fields: Vec<&str>, index: usize) -> Resu
 /// Match within 1 ms. Hold the previous match through gaps and the first match at the start.
 /// Both slices must be ordered by timestamp.
 pub fn evaluate(reference: &[Sample], estimate: &[Sample]) -> Result<Errors> {
+    Ok(compare(reference, estimate)?.errors)
+}
+
+/// Return the score and its per-reference-frame errors, with the same alignment and gap handling.
+pub fn compare(reference: &[Sample], estimate: &[Sample]) -> Result<Comparison> {
     ensure!(
         !reference.is_empty() && !estimate.is_empty(),
         "empty trajectory"
@@ -142,6 +162,11 @@ pub fn evaluate(reference: &[Sample], estimate: &[Sample]) -> Result<Errors> {
 
     let count = pairs.len() as f64;
     let (position_rotation, reference_center, estimate_center) = align_positions(&pairs);
+    let inverse_rotation = position_rotation.transpose();
+    let reference_to_estimate = Pose::from_parts(
+        Translation3::from(estimate_center - inverse_rotation * reference_center),
+        UnitQuaternion::from_rotation_matrix(&Rotation3::from_matrix_unchecked(inverse_rotation)),
+    );
 
     // The dominant eigenvector gives the chordal L2 mean of the relative rotations.
     let chordal = pairs
@@ -161,7 +186,8 @@ pub fn evaluate(reference: &[Sample], estimate: &[Sample]) -> Result<Errors> {
     let mut position_squared_sum = 0.0;
     let mut orientation_sum = 0.0;
     let mut orientation_squared_sum = 0.0;
-    for (r, e) in pairs {
+    let mut frames = Vec::with_capacity(reference.len());
+    for (sample, (r, e)) in reference.iter().zip(pairs) {
         let position =
             position_rotation * (e.translation.vector - estimate_center) + reference_center;
         let error = (r.translation.vector - position).norm();
@@ -171,17 +197,26 @@ pub fn evaluate(reference: &[Sample], estimate: &[Sample]) -> Result<Errors> {
         let angle = r.rotation.angle_to(&(orientation_rotation * e.rotation));
         orientation_sum += angle;
         orientation_squared_sum += angle.powi(2);
+        frames.push(FrameError {
+            timestamp_ms: sample.timestamp_ms,
+            position_m: error,
+            orientation_deg: angle.to_degrees(),
+        });
     }
 
-    Ok(Errors {
-        matched_frames: matched,
-        reference_frames: reference.len(),
-        mean_position_m: position_sum / count,
-        max_position_m: position_max,
-        rmse_position_m: (position_squared_sum / count).sqrt(),
-        position_scale_factor,
-        mean_orientation_deg: (orientation_sum / count).to_degrees(),
-        rmse_orientation_deg: (orientation_squared_sum / count).sqrt().to_degrees(),
+    Ok(Comparison {
+        errors: Errors {
+            matched_frames: matched,
+            reference_frames: reference.len(),
+            mean_position_m: position_sum / count,
+            max_position_m: position_max,
+            rmse_position_m: (position_squared_sum / count).sqrt(),
+            position_scale_factor,
+            mean_orientation_deg: (orientation_sum / count).to_degrees(),
+            rmse_orientation_deg: (orientation_squared_sum / count).sqrt().to_degrees(),
+        },
+        frames,
+        reference_to_estimate,
     })
 }
 
@@ -247,10 +282,26 @@ mod tests {
             "timestamp_ms,tx,ty,tz,qx,qy,qz,qw\n0,0,0,0,0,0,0,1\n10,0,0,0,0,0,0,1\n20,1,0,0,0,0,0,1\n30,1,0,0,0,0,0,1\n40,1,1,0,0,0,0,1",
         )?;
         let estimate = parse("40 4 7 2 0 0 -1 -1\n20.5 5 7 2 0 0 1 1\n9.5 5 6 2 0 0 1 1")?;
-        let errors = evaluate(&reference, &estimate)?;
+        let comparison = compare(&reference, &estimate)?;
+        let errors = comparison.errors;
         assert_eq!((errors.matched_frames, errors.reference_frames), (3, 5));
         assert!(errors.mean_position_m < 1e-12);
         assert!(errors.mean_orientation_deg < 1e-12);
+        assert_eq!(comparison.frames.len(), 5);
+        for ((sample, error), matched) in reference
+            .iter()
+            .zip(&comparison.frames)
+            .zip([0, 0, 1, 1, 2])
+        {
+            assert_eq!(sample.timestamp_ms, error.timestamp_ms);
+            assert!(error.position_m < 1e-12 && error.orientation_deg < 1e-12);
+            let reference_in_estimate = comparison.reference_to_estimate
+                * nalgebra::Point3::from(sample.pose.translation.vector);
+            assert!(
+                (reference_in_estimate.coords - estimate[matched].pose.translation.vector).norm()
+                    < 1e-12
+            );
+        }
         Ok(())
     }
 
