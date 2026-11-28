@@ -4,7 +4,7 @@ use nalgebra::{Matrix3, Point3, Vector3};
 use opencv::core::{Mat, Point2f};
 use rayon::prelude::*;
 
-use super::{Calibration, Landmark, Observation, Pose, bundle, vision};
+use super::{Calibration, Landmark, Observation, Pose, bundle, matching, vision};
 
 const POSE_ERROR: f64 = 6.0;
 const LANDMARK_ERROR: f64 = 5.0;
@@ -46,15 +46,23 @@ pub(super) fn run(
 
     loop {
         for &(id, index) in &frames[last] {
+            let track = &tracks[id];
+            let stereo_point = stereo(calibration, &track[index]);
             if points[id].is_some() {
+                if stereo_point.is_some() {
+                    // A new stereo anchor can improve correspondences without adding any.
+                    for observation in nearby_observations(track, last) {
+                        attempted[observation.frame] = [0; 2];
+                    }
+                }
                 continue;
             }
-            let point = stereo(calibration, &tracks[id][index])
+            let point = stereo_point
                 .map(|local| poses[last].unwrap() * local)
-                .or_else(|| fit_point(calibration, &poses, &tracks[id]));
+                .or_else(|| fit_point(calibration, &poses, track));
             if let Some(point) = point {
                 points[id] = Some(point);
-                for observation in &tracks[id] {
+                for observation in track {
                     for (side, pixel) in observation.pixels.iter().enumerate() {
                         support[observation.frame][side] += usize::from(pixel.is_some());
                     }
@@ -74,7 +82,13 @@ pub(super) fn run(
             attempted[frame] = support[frame];
             let observations: Vec<_> = frames[frame]
                 .iter()
-                .filter_map(|&(track, index)| Some((points[track]?, tracks[track][index])))
+                .filter_map(|&(id, index)| {
+                    let point = points[id]?;
+                    let track = &tracks[id];
+                    let point =
+                        nearby_stereo_point(calibration, &poses, track, frame).unwrap_or(point);
+                    Some((point, track[index]))
+                })
                 .collect();
             if let Some(pose) = register(calibration, &matrices, &observations)? {
                 poses[frame] = Some(pose);
@@ -155,6 +169,34 @@ fn strongest(counts: [usize; 2]) -> usize {
 
 fn stereo(calibration: &Calibration, observation: &Observation) -> Option<Point3<f64>> {
     calibration.triangulate(observation.pixels[0]?, observation.pixels[1]?)
+}
+
+fn nearby_observations(track: &[Observation], frame: usize) -> impl Iterator<Item = &Observation> {
+    let start = frame.saturating_sub(matching::MAX_NEARBY_OFFSET);
+    let end = frame.saturating_add(matching::MAX_NEARBY_OFFSET);
+    let first = track.partition_point(|observation| observation.frame < start);
+    track[first..]
+        .iter()
+        .take_while(move |observation| observation.frame <= end)
+}
+
+fn nearby_stereo_point(
+    calibration: &Calibration,
+    poses: &[Option<Pose>],
+    track: &[Observation],
+    frame: usize,
+) -> Option<Point3<f64>> {
+    // Local stereo limits the effect of pose and depth error accumulated across the map.
+    let (_, pose, local) = nearby_observations(track, frame)
+        .filter_map(|observation| {
+            Some((
+                observation.frame.abs_diff(frame),
+                poses[observation.frame]?,
+                stereo(calibration, observation)?,
+            ))
+        })
+        .min_by_key(|&(distance, _, _)| distance)?;
+    Some(pose * local)
 }
 
 fn register(
@@ -268,4 +310,45 @@ fn fit_point(
         views += inliers.iter().flatten().count();
     }
     (views >= 2).then_some(point)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pose_correspondence_uses_nearest_registered_stereo_observation() {
+        let camera = json!({
+            "fx": 100.0, "fy": 100.0, "cx": 50.0, "cy": 50.0,
+            "width": 100, "height": 100
+        });
+        let calibration = serde_json::from_value(json!({
+            "left": camera, "right": camera, "baseline_m": 0.1
+        }))
+        .unwrap();
+        let mut poses = vec![None; 40];
+        poses[12] = Some(Pose::translation(1.0, 0.0, 0.0));
+        poses[19] = Some(Pose::translation(2.0, 0.0, 0.0));
+        poses[23] = Some(Pose::translation(3.0, 0.0, 0.0));
+        let observe = |frame, right_x| Observation {
+            frame,
+            pixels: [
+                Some(Point2f::new(50.0, 50.0)),
+                Some(Point2f::new(right_x, 50.0)),
+            ],
+            pixel_sigma: [1.0; 2],
+            gray: [128; 2],
+        };
+        let track = [
+            observe(12, 40.0),
+            observe(18, 40.0), // Its pose is still unknown.
+            observe(19, 60.0), // Negative disparity.
+            observe(23, 40.0),
+        ];
+
+        let point = nearby_stereo_point(&calibration, &poses, &track, 20).unwrap();
+        assert!((point - Point3::new(3.0, 0.0, 1.0)).norm() < 1e-10);
+        assert!(nearby_stereo_point(&calibration, &poses, &track, 39).is_none());
+    }
 }

@@ -18,7 +18,8 @@ pub(super) struct Match {
     pub confidence: f32,
 }
 
-const NEARBY_OFFSETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 10, 15];
+pub(super) const MAX_NEARBY_OFFSET: usize = 15;
+const NEARBY_OFFSETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 10, MAX_NEARBY_OFFSET];
 const KEYFRAME_STRIDE: usize = 20;
 const MIN_PAIR_INLIERS: usize = 12;
 const MAX_TEMPORAL_MATCHES: usize = 256;
