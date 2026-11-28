@@ -32,6 +32,7 @@ const TOGGLES: [(f32, Action); 3] = [
     (54.0, Action::ToggleVideo),
 ];
 const FIT_WIDTHS: [f32; 2] = [76.0, 62.0];
+const VIDEO_HEADER_HEIGHT: f32 = 50.0;
 const DOCK_HEIGHT: f32 = 62.0;
 const DIVIDER_WIDTH: f32 = 12.0;
 const MIN_FEED_WIDTH: f32 = 180.0;
@@ -47,6 +48,7 @@ pub(super) struct Layout {
     toggles: [(Rect, Action); 3],
     toggle_count: usize,
     fit: Option<[(Rect, Action); 2]>,
+    grayscale: Option<(Rect, Action)>,
 }
 
 impl Layout {
@@ -71,6 +73,26 @@ impl Layout {
         } else {
             (None, None)
         };
+        let grayscale = feeds.map(|area| {
+            let width = 88.0;
+            (
+                Rect::new(
+                    area.right() - OVERLAY_INSET - width,
+                    area.y + OVERLAY_INSET,
+                    width,
+                    CONTROL_HEIGHT,
+                ),
+                Action::ToggleGrayscale,
+            )
+        });
+        let feeds = feeds.map(|area| {
+            Rect::new(
+                area.x,
+                area.y + VIDEO_HEADER_HEIGHT,
+                area.w,
+                area.h - VIDEO_HEADER_HEIGHT,
+            )
+        });
         let pane_width = divider.map_or(workspace.w, |rect| rect.x - workspace.x);
         let view = Rect::new(workspace.x, workspace.y, pane_width, workspace.h);
         let toggle_width = TOGGLES.iter().map(|(width, _)| width).sum::<f32>() + 2.0 * CONTROL_GAP;
@@ -125,6 +147,7 @@ impl Layout {
             toggles,
             toggle_count,
             fit,
+            grayscale,
         }
     }
 
@@ -146,6 +169,7 @@ impl Layout {
         self.control_groups()
             .into_iter()
             .flatten()
+            .chain(self.grayscale.iter())
             .find_map(|&(rect, action)| {
                 (rect.contains(mouse) && (action != Action::ToggleVideo || self.video_available))
                     .then_some(action)
@@ -155,14 +179,19 @@ impl Layout {
     pub fn draw(&self, ty: &Typography, layers: &Layers, mouse: Vec2, resizing: bool) {
         mask_scene_corners(self.view);
         let [toggles, fit] = self.control_groups();
-        for background in [toggles, fit].into_iter().filter_map(control_background) {
+        let grayscale = self.grayscale.as_slice();
+        for background in [toggles, fit, grayscale]
+            .into_iter()
+            .filter_map(control_background)
+        {
             rounded(background, PANEL_RADIUS, PANEL);
         }
-        for &(rect, action) in toggles {
+        for &(rect, action) in toggles.iter().chain(grayscale) {
             let (label, active, enabled) = match action {
                 Action::ToggleCloud => ("Point cloud", layers.cloud, true),
                 Action::ToggleCameras => ("Cameras", layers.cameras, true),
                 Action::ToggleVideo => ("Video", self.feeds.is_some(), self.video_available),
+                Action::ToggleGrayscale => ("Grayscale", layers.grayscale, true),
                 _ => unreachable!(),
             };
             draw_toggle(ty, rect, label, active, enabled, mouse);
@@ -285,6 +314,7 @@ pub(super) enum Action {
     ToggleCloud,
     ToggleCameras,
     ToggleVideo,
+    ToggleGrayscale,
     FitScene,
     FitRig,
 }
@@ -554,6 +584,13 @@ mod tests {
                 assert!(layout.action(rect.center()) == Some(action));
             }
             assert!(!layout.over_controls(layout.view.center()));
+            let (grayscale, _) = layout.grayscale.unwrap();
+            assert!(layout.action(grayscale.center()) == Some(Action::ToggleGrayscale));
+            assert!(grayscale.bottom() < layout.feeds.unwrap().y);
+            assert!(
+                Layout::new(size, false, sidebar_width).action(grayscale.center())
+                    != Some(Action::ToggleGrayscale)
+            );
             assert!(layout.timeline.dock.y > layout.view.bottom());
             assert!(layout.timeline.dock.y > layout.feeds.unwrap().bottom());
             assert!(layout.timeline.next.right() < layout.timeline.track.x);

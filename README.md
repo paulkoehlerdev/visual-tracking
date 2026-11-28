@@ -53,7 +53,7 @@ Pass the tracker output directory and the corresponding recording directory. The
 
 Drag to orbit, right-drag to pan, and scroll to zoom. The viewer opens in **Fit scene** (**R**), looking along the first left camera’s optical axis. Use **Fit rig** (**F**) to frame the path and cameras. Drag the timeline to scrub, use the arrow keys to step by one frame, and press **Space** to play or pause.
 
-Yellow marks connect the selected frame's measured pixels to their landmarks in the 3D cloud. Use **Point cloud** to hide or show the landmarks and their yellow overlays.
+Yellow marks connect the selected frame's measured pixels to their landmarks in the 3D cloud. Use **Point cloud** to hide or show the landmarks and their yellow overlays. Use **Grayscale** above the camera feeds to compare both videos in color and monochrome.
 
 ## Score two files
 
