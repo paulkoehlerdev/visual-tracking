@@ -46,6 +46,7 @@ pub(super) fn add_tracks(
             let mut keypoints: Vector<KeyPoint> = detected.into_iter().collect();
             let mut descriptors = Mat::default();
             sift.compute(gray, &mut keypoints, &mut descriptors)?;
+            normalize_root_sift(&mut descriptors)?;
             Ok::<_, anyhow::Error>((keypoints, descriptors))
         })
         .collect::<Result<Vec<_>>>()?;
@@ -188,6 +189,20 @@ pub(super) fn add_tracks(
     Ok(())
 }
 
+/// Convert SIFT histograms to RootSIFT for the L2 matcher.
+fn normalize_root_sift(descriptors: &mut Mat) -> opencv::Result<()> {
+    for row in 0..descriptors.rows() {
+        let descriptor = descriptors.at_row_mut::<f32>(row)?;
+        let sum: f32 = descriptor.iter().sum();
+        if sum > 0.0 {
+            for bin in descriptor {
+                *bin = (*bin / sum).sqrt();
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Refine the descriptor positions using the original image patches in both cameras.
 fn refine_links(
     source: &Frame,
@@ -223,4 +238,21 @@ fn refine_links(
         }
     }
     Ok(links)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_sift_normalizes_each_descriptor_independently() -> opencv::Result<()> {
+        let mut descriptors =
+            Mat::from_slice_2d(&[[9.0_f32, 16.0, 0.0], [4.0, 0.0, 0.0], [0.0; 3]])?;
+        normalize_root_sift(&mut descriptors)?;
+        assert_eq!(descriptors.at_row::<f32>(0)?, &[0.6, 0.8, 0.0]);
+        assert_eq!(descriptors.at_row::<f32>(1)?, &[1.0, 0.0, 0.0]);
+        assert_eq!(descriptors.at_row::<f32>(2)?, &[0.0; 3]);
+        normalize_root_sift(&mut Mat::default())?;
+        Ok(())
+    }
 }
