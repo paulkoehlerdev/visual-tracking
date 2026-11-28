@@ -2,7 +2,7 @@ use std::{fs::File, io, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use macroquad::prelude::*;
-use nalgebra::Point3;
+use nalgebra::{Point3, Vector3};
 
 use crate::{
     calibration::{Calibration, Camera},
@@ -12,9 +12,9 @@ use crate::{
 
 use super::cloud::{self, Point};
 
-pub(super) const PATH: Color = color_u8!(104, 196, 255, 255);
-pub(super) const LEFT: Color = color_u8!(84, 233, 184, 255);
-pub(super) const RIGHT: Color = color_u8!(255, 175, 104, 255);
+pub(super) const PATH: Color = color_u8!(170, 190, 255, 255);
+pub(super) const LEFT: Color = color_u8!(103, 214, 181, 255);
+pub(super) const RIGHT: Color = color_u8!(244, 158, 128, 255);
 const CAMERA_STROKE: f32 = 2.0;
 
 pub(super) struct Frame {
@@ -25,12 +25,11 @@ pub(super) struct Frame {
 
 pub(super) struct Scene {
     pub frames: Vec<Frame>,
-    pub all: Vec<Point>,
-    pub sift: Option<Vec<Point>>,
+    pub points: Vec<Point>,
     pub observations: Option<Vec<Vec<LandmarkObservation>>>,
     pub image_size: Vec2,
-    pub baseline: f64,
     pub name: String,
+    pub view_basis: Mat3,
     pub center: Vec3,
     pub radius: f32,
     pub rig_center: Vec3,
@@ -46,18 +45,18 @@ impl Scene {
     pub fn load(output: &Path, recording: &Path) -> Result<Self> {
         let samples = score::read(&output.join("trajectory.txt"))?;
         let cloud_path = output.join("pointcloud.ply");
-        let all = cloud::read(&cloud_path)?
+        let points = cloud::read(&cloud_path)?
             .with_context(|| format!("missing {}", cloud_path.display()))?;
-        let sift = cloud::read(&output.join("sift_pointcloud.ply"))?;
         let calibration = Calibration::read(recording)?;
         let image_size = vec2(
             calibration.left.width as f32,
             calibration.left.height as f32,
         );
-        let observations = read_observations(output, samples.len(), all.len())?;
+        let observations = read_observations(output, samples.len(), points.len())?;
         let baseline = calibration.baseline().context("missing stereo baseline")?;
         let depth = baseline * 1.15;
         let start = samples[0].timestamp_ms;
+        let view_basis = view_basis(&samples[0].pose);
         let frames: Vec<_> = samples
             .into_iter()
             .map(|sample| Frame {
@@ -76,14 +75,7 @@ impl Scene {
                 && frame.right.is_finite()),
             "trajectory is outside the viewer's numeric range"
         );
-        let initial_cloud = if observations.is_some() {
-            &all
-        } else {
-            sift.as_deref()
-                .filter(|points| !points.is_empty())
-                .unwrap_or(&all)
-        };
-        let (center, radius) = bounds(&frames, initial_cloud);
+        let (center, radius) = bounds(&frames, &points);
         let (rig_center, rig_radius) = bounds(&frames, &[]);
         ensure!(
             center.is_finite() && radius.is_finite(),
@@ -95,12 +87,11 @@ impl Scene {
             .unwrap_or_else(|| recording.display().to_string());
         Ok(Self {
             frames,
-            all,
-            sift,
+            points,
             observations,
             image_size,
-            baseline,
             name,
+            view_basis,
             center,
             radius,
             rig_center,
@@ -134,7 +125,7 @@ impl Scene {
         strokes.begin(camera, height);
         let elapsed = self.frames[..=current].windows(2);
         let remaining = self.frames[current..].windows(2);
-        for (segments, color) in [(elapsed, PATH), (remaining, tint(PATH, 0.78))] {
+        for (segments, color) in [(elapsed, PATH), (remaining, tint(PATH, 0.71))] {
             for segment in segments {
                 strokes.line(segment[0].left.origin, segment[1].left.origin, color, 2.5);
             }
@@ -284,6 +275,15 @@ pub(super) fn world(x: f32, y: f32, z: f32) -> Vec3 {
     vec3(x, -y, -z)
 }
 
+fn view_basis(pose: &Pose) -> Mat3 {
+    let axis = |direction: Vector3<f64>| {
+        let v = pose.rotation * direction;
+        world(v.x as f32, v.y as f32, v.z as f32)
+    };
+    // Use the first camera's image axes and look along its optical axis.
+    Mat3::from_cols(axis(Vector3::x()), axis(-Vector3::y()), axis(-Vector3::z()))
+}
+
 fn bounds(frames: &[Frame], cloud: &[Point]) -> (Vec3, f32) {
     let mut min = Vec3::splat(f32::MAX);
     let mut max = Vec3::splat(f32::MIN);
@@ -312,10 +312,28 @@ fn bounds(frames: &[Frame], cloud: &[Point]) -> (Vec3, f32) {
     (center, radius.max(0.1))
 }
 
-#[cfg(all(test, feature = "tracking"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn fit_view_uses_the_camera_forward_and_image_up_axes() {
+        let mut pose = Pose::translation(4.0, 2.0, -1.0);
+        pose.rotation = nalgebra::UnitQuaternion::from_euler_angles(0.6, -0.4, 1.3);
+        let basis = view_basis(&pose);
+        let look = pose * Point3::new(0.0, 0.0, 1.0) - pose.translation.vector;
+        let up = pose * Point3::new(0.0, -1.0, 0.0) - pose.translation.vector;
+        assert!(
+            (-basis.z_axis).abs_diff_eq(world(look.x as f32, look.y as f32, look.z as f32), 1e-6)
+        );
+        assert!(
+            basis
+                .y_axis
+                .abs_diff_eq(world(up.x as f32, up.y as f32, up.z as f32), 1e-6)
+        );
+    }
+
+    #[cfg(feature = "tracking")]
     #[test]
     fn loads_observations_from_one_or_both_cameras() -> Result<()> {
         let directory = tempfile::tempdir()?;
@@ -327,7 +345,7 @@ mod tests {
         )?;
         let frames = read_observations(directory.path(), 2, 1)?.unwrap();
         assert_eq!(frames[0][0].pixel(0), Some([21.0, 14.0]));
-        assert!(frames[0][0].sift);
+        assert_eq!(frames[0][0].pixel(1), Some([16.0, 14.0]));
         assert_eq!(frames[1][0].pixel(0), None);
         assert_eq!(frames[1][0].pixel(1), Some([17.0, 15.0]));
         Ok(())

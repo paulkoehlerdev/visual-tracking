@@ -17,7 +17,7 @@ nalgebra = "0.34"
 faer = { version = "0.24", default-features = false, features = ["rayon", "sparse-linalg", "std"], optional = true }
 image = { version = "0.24", default-features = false, features = ["jpeg"], optional = true }
 macroquad = { version = "0.4.16", default-features = false, optional = true }
-opencv = { version = "0.102", default-features = false, features = ["clang-runtime", "calib3d"], optional = true }
+opencv = { version = "0.102", default-features = false, features = ["clang-runtime", "calib3d", "geometry"], optional = true }
 rayon = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }

@@ -1,5 +1,6 @@
 mod cloud;
 mod scene;
+mod ui;
 mod video;
 
 use std::path::{Path, PathBuf};
@@ -8,24 +9,16 @@ use anyhow::Result;
 use macroquad::prelude::*;
 
 use self::{
-    scene::{LEFT, PATH, RIGHT, Scene, Strokes},
+    scene::{Scene, Strokes},
+    ui::{Action, CANVAS, Layout, OBSERVED, Sidebar, Timeline, Typography, WINDOW},
     video::Feed,
 };
-
-const BACKGROUND: Color = color_u8!(13, 20, 31, 255);
-const PANEL: Color = color_u8!(19, 29, 43, 255);
-const LINE: Color = color_u8!(44, 62, 81, 255);
-const MUTED: Color = color_u8!(153, 173, 194, 255);
-const TEXT: Color = color_u8!(230, 240, 248, 255);
-const OBSERVED: Color = color_u8!(255, 227, 93, 255);
-const TOP: f32 = 94.0;
-const BOTTOM: f32 = 94.0;
 
 pub fn run(output: &Path, recording: &Path) -> Result<()> {
     let scene = Scene::load(output, recording)?;
     macroquad::Window::from_config(
         Conf {
-            window_title: format!("Stereo tracking · {}", scene.name),
+            window_title: format!("Stereo Viewer — {}", scene.name),
             window_width: 1180,
             window_height: 780,
             high_dpi: true,
@@ -37,11 +30,10 @@ pub fn run(output: &Path, recording: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Cloud {
-    Sift,
-    All,
-    Hidden,
+struct Layers {
+    cloud: bool,
+    cameras: bool,
+    video: bool,
 }
 
 struct Playback {
@@ -60,17 +52,21 @@ impl Playback {
         }
     }
 
-    fn update(&mut self, scene: &Scene, footer: f32, mouse: Vec2) {
-        let (play, track) = timeline_controls(footer);
-        let clicked = is_mouse_button_pressed(MouseButton::Left);
-        if is_key_pressed(KeyCode::Space) || (clicked && play.contains(mouse)) {
-            self.toggle(scene.duration());
+    fn update(&mut self, scene: &Scene, controls: &Timeline, mouse: Vec2, clicked: bool) {
+        let duration = scene.duration();
+        if is_key_pressed(KeyCode::Space) || (clicked && controls.play.contains(mouse)) {
+            self.toggle(duration);
         }
         let frame = scene.frame_at(self.seconds);
-        let step = if is_key_pressed(KeyCode::Left) {
+        let last = scene.frames.len() - 1;
+        let step = if is_key_pressed(KeyCode::Left)
+            || (frame > 0 && clicked && controls.previous.contains(mouse))
+        {
             Some(frame.saturating_sub(1))
-        } else if is_key_pressed(KeyCode::Right) {
-            Some((frame + 1).min(scene.frames.len() - 1))
+        } else if is_key_pressed(KeyCode::Right)
+            || (frame < last && clicked && controls.next.contains(mouse))
+        {
+            Some((frame + 1).min(last))
         } else {
             None
         };
@@ -79,16 +75,17 @@ impl Playback {
             self.seconds = scene.frames[frame].seconds;
         }
         if self.playing {
-            self.seconds = (self.seconds + f64::from(get_frame_time())).min(scene.duration());
-            self.playing = self.seconds < scene.duration();
+            self.seconds = (self.seconds + f64::from(get_frame_time())).min(duration);
+            self.playing = self.seconds < duration;
         }
-        if scene.duration() > 0.0 && clicked && track.contains(mouse) {
+        let track = controls.track;
+        if duration > 0.0 && track.w > 1.0 && clicked && track.contains(mouse) {
             self.scrubbing = true;
             self.playing = false;
         }
         if self.scrubbing {
             let progress = ((mouse.x - track.x) / track.w).clamp(0.0, 1.0);
-            self.seconds = f64::from(progress) * scene.duration();
+            self.seconds = f64::from(progress) * duration;
             self.scrubbing = is_mouse_button_down(MouseButton::Left);
         }
     }
@@ -96,6 +93,7 @@ impl Playback {
 
 struct Orbit {
     target: Vec3,
+    basis: Mat3,
     radius: f32,
     distance: f32,
     azimuth: f32,
@@ -105,28 +103,30 @@ struct Orbit {
 }
 
 impl Orbit {
-    fn new(target: Vec3, radius: f32) -> Self {
+    fn new(target: Vec3, radius: f32, basis: Mat3) -> Self {
         Self {
             target,
+            basis,
             radius,
             distance: 2.9 * radius,
-            azimuth: 0.85,
-            elevation: 0.6,
+            azimuth: 0.0,
+            elevation: 0.0,
             previous_mouse: mouse_position().into(),
             drag: None,
         }
     }
 
     fn direction(&self) -> Vec3 {
-        vec3(
-            self.azimuth.sin() * self.elevation.cos(),
-            self.elevation.sin(),
-            self.azimuth.cos() * self.elevation.cos(),
-        )
+        self.basis
+            * vec3(
+                self.azimuth.sin() * self.elevation.cos(),
+                self.elevation.sin(),
+                self.azimuth.cos() * self.elevation.cos(),
+            )
     }
 
-    fn update(&mut self, mouse: Vec2, in_scene: bool) {
-        if in_scene {
+    fn update(&mut self, mouse: Vec2, view: Rect, accepts_input: bool) {
+        if accepts_input && view.contains(mouse) {
             for button in [MouseButton::Left, MouseButton::Right] {
                 if is_mouse_button_pressed(button) {
                     self.drag = Some(button);
@@ -145,9 +145,10 @@ impl Orbit {
             }
             Some(MouseButton::Right) => {
                 let direction = self.direction();
-                let right = Vec3::Y.cross(direction).normalize();
+                let right = self.basis.y_axis.cross(direction).normalize();
                 let up = direction.cross(right);
-                self.target += (-right * delta.x + up * delta.y) * self.distance / screen_height();
+                let distance = self.distance / (view.w / view.h).min(1.0);
+                self.target += (-right * delta.x + up * delta.y) * distance / view.h;
             }
             _ => {}
         }
@@ -160,11 +161,11 @@ impl Orbit {
         Camera3D {
             position: self.target + self.direction() * distance,
             target: self.target,
-            up: Vec3::Y,
+            up: self.basis.y_axis,
             aspect: Some(aspect),
             viewport: Some((
-                0,
-                ((screen_height() - view.y - view.h) * dpi).round() as i32,
+                (view.x * dpi).round() as i32,
+                ((screen_height() - view.bottom()) * dpi).round() as i32,
                 (view.w * dpi).round() as i32,
                 (view.h * dpi).round() as i32,
             )),
@@ -183,23 +184,23 @@ async fn display(scene: Scene, recording: PathBuf) {
             std::process::exit(1);
         }
     };
-    let all = cloud::meshes(&scene.all, cloud::Point::vertex);
-    let sift = cloud::meshes(
-        scene.sift.as_deref().unwrap_or_default(),
-        cloud::Point::vertex,
-    );
-    let mut mode = if scene.observations.is_some() || sift.is_empty() {
-        Cloud::All
-    } else {
-        Cloud::Sift
+    let points = cloud::meshes(&scene.points, cloud::Point::vertex);
+    let ty = match Typography::load() {
+        Ok(ty) => ty,
+        Err(error) => {
+            eprintln!("Cannot initialize viewer fonts: {error}");
+            std::process::exit(1);
+        }
     };
-    let mut cameras = true;
-    let mut show_video = true;
+    let mut layers = Layers {
+        cloud: true,
+        cameras: true,
+        video: true,
+    };
     let mut feed = Feed::new(recording, scene.frames.len());
-    let mut orbit = Orbit::new(scene.center, scene.radius);
+    let mut orbit = Orbit::new(scene.center, scene.radius, scene.view_basis);
     let mut strokes = Strokes::new();
     let mut selection = None;
-    let mut visible_observations = Vec::new();
     let mut highlights = Vec::new();
     let mut playback = Playback {
         seconds: 0.0,
@@ -207,257 +208,89 @@ async fn display(scene: Scene, recording: PathBuf) {
         scrubbing: false,
     };
 
+    let spacing = 10.0_f32.powf((scene.radius / 3.0).log10().floor());
+    let grid_center = vec3(
+        (scene.center.x / spacing).round() * spacing,
+        ((scene.center.y - scene.radius * 0.50) / spacing).floor() * spacing,
+        (scene.center.z / spacing).round() * spacing,
+    );
+    let mut sidebar = Sidebar::new(screen_width());
     loop {
         let mouse = Vec2::from(mouse_position());
-        let footer = (screen_height() - BOTTOM).max(TOP);
-        let width = screen_width();
-        let video_width = if show_video && width >= 570.0 {
-            (width * 0.29).clamp(240.0, 390.0)
+        let clicked = is_mouse_button_pressed(MouseButton::Left);
+        let pressed = is_mouse_button_down(MouseButton::Left);
+        let size = vec2(screen_width(), screen_height());
+        let mut layout = Layout::new(size, layers.video, sidebar.width);
+        let resizing = sidebar.update(&layout, mouse, clicked, pressed);
+        if resizing {
+            layout = Layout::new(size, layers.video, sidebar.width);
+            orbit.drag = None;
+        }
+        let action = if clicked && !resizing {
+            layout.action(mouse)
         } else {
-            0.0
+            None
         };
-        let view = Rect::new(
-            0.0,
-            TOP,
-            (width - video_width).max(1.0),
-            (footer - TOP).max(1.0),
-        );
-        if is_key_pressed(KeyCode::R) {
-            orbit = Orbit::new(scene.center, scene.radius);
+        match action {
+            Some(Action::ToggleCloud) => layers.cloud = !layers.cloud,
+            Some(Action::ToggleCameras) => layers.cameras = !layers.cameras,
+            Some(Action::ToggleVideo) => {
+                layers.video = !layers.video;
+                layout = Layout::new(size, layers.video, sidebar.width);
+            }
+            _ => {}
         }
-        if is_key_pressed(KeyCode::F) {
-            orbit = Orbit::new(scene.rig_center, scene.rig_radius);
+        if is_key_pressed(KeyCode::R) || matches!(action, Some(Action::FitScene)) {
+            orbit = Orbit::new(scene.center, scene.radius, scene.view_basis);
         }
-        orbit.update(mouse, view.contains(mouse));
-        playback.update(&scene, footer, mouse);
+        if is_key_pressed(KeyCode::F) || matches!(action, Some(Action::FitRig)) {
+            orbit = Orbit::new(scene.rig_center, scene.rig_radius, scene.view_basis);
+        }
+
+        let view = layout.view;
+        orbit.update(mouse, view, !resizing && !layout.over_controls(mouse));
+        playback.update(&scene, &layout.timeline, mouse, clicked);
         feed.poll();
         let frame = scene.frame_at(playback.seconds);
-        if selection != Some((frame, mode)) {
-            selection = Some((frame, mode));
-            visible_observations.clear();
-            if let Some(observations) = &scene.observations
-                && mode != Cloud::Hidden
-            {
-                visible_observations.extend(
-                    observations[frame]
-                        .iter()
-                        .filter(|row| mode == Cloud::All || row.sift),
-                );
-            }
-            highlights = cloud::meshes(&visible_observations, |row| {
-                (scene.all[row.landmark_index].position, OBSERVED.into())
+        let observations = scene
+            .observations
+            .as_ref()
+            .filter(|_| layers.cloud)
+            .map_or(&[][..], |rows| rows[frame].as_slice());
+        if selection != Some((frame, layers.cloud)) {
+            selection = Some((frame, layers.cloud));
+            highlights = cloud::meshes(observations, |row| {
+                (scene.points[row.landmark_index].position, OBSERVED.into())
             });
         }
 
-        clear_background(BACKGROUND);
+        clear_background(WINDOW);
+        ui::fill(view, CANVAS);
         let camera = orbit.camera(scene.radius, view);
         set_camera(&camera);
-        let spacing = 10.0_f32.powf((scene.radius / 3.0).log10().floor());
-        let grid_center = vec3(
-            (scene.center.x / spacing).round() * spacing,
-            ((scene.center.y - scene.radius * 0.50) / spacing).floor() * spacing,
-            (scene.center.z / spacing).round() * spacing,
-        );
         draw_grid_ex(
             24,
             spacing,
-            LINE,
-            color_u8!(25, 40, 57, 255),
+            color_u8!(50, 54, 62, 255),
+            color_u8!(35, 39, 44, 255),
             grid_center,
             Quat::IDENTITY,
         );
-        let viewport = vec2(view.w, view.h);
-        match mode {
-            Cloud::Sift => cloud::draw(&sift, &material, viewport, 4.5),
-            Cloud::All => cloud::draw(&all, &material, viewport, 3.0),
-            Cloud::Hidden => {}
+        let viewport = view.size();
+        if layers.cloud {
+            cloud::draw(&points, &material, viewport, 2.6);
         }
-        scene.draw(&camera, view.h, frame, cameras, &mut strokes);
+        scene.draw(&camera, view.h, frame, layers.cameras, &mut strokes);
         if !highlights.is_empty() {
-            cloud::draw(&highlights, &material, viewport, 7.0);
+            cloud::draw(&highlights, &material, viewport, 5.4);
         }
 
         set_default_camera();
-        if video_width > 0.0 {
-            feed.draw(
-                Rect::new(view.w, TOP, video_width, view.h),
-                frame,
-                scene.image_size,
-                scene
-                    .observations
-                    .as_ref()
-                    .map(|_| visible_observations.as_slice()),
-            );
+        if let Some(area) = layout.feeds {
+            feed.draw(&ty, area, frame, scene.image_size, observations);
         }
-        header(&scene, &mut mode, &mut cameras, &mut show_video, &mut orbit);
-        timeline(&scene, &playback, footer);
+        layout.draw(&ty, &layers, mouse, resizing);
+        layout.timeline.draw(&ty, &scene, &playback, mouse);
         next_frame().await;
     }
-}
-
-fn header(
-    scene: &Scene,
-    mode: &mut Cloud,
-    cameras: &mut bool,
-    show_video: &mut bool,
-    orbit: &mut Orbit,
-) {
-    let width = screen_width();
-    draw_rectangle(0.0, 0.0, width, TOP, PANEL);
-    draw_line(0.0, TOP, width, TOP, 1.0, LINE);
-    let title: String = scene.name.chars().take(32).collect();
-    draw_text(&title, 22.0, 35.0, 29.0, TEXT);
-
-    let details = match scene.sift.as_ref() {
-        Some(points) => format!(
-            "{} poses   /   {} SIFT   /   {} total",
-            scene.frames.len(),
-            points.len(),
-            scene.all.len(),
-        ),
-        None => format!(
-            "{} poses   /   {} landmarks   /   No SIFT export",
-            scene.frames.len(),
-            scene.all.len(),
-        ),
-    };
-    if width >= 610.0 {
-        let text_width = measure_text(&details, None, 16, 1.0).width;
-        draw_text(&details, width - text_width - 22.0, 33.0, 16.0, MUTED);
-    }
-    let y = 51.0;
-    let has_sift = scene.sift.as_ref().is_some_and(|points| !points.is_empty());
-    for (label, value, x, size, enabled) in [
-        ("SIFT points", Cloud::Sift, 22.0, 103.0, has_sift),
-        ("All points", Cloud::All, 132.0, 91.0, true),
-        ("Hide points", Cloud::Hidden, 230.0, 103.0, true),
-    ] {
-        if button(Rect::new(x, y, size, 28.0), label, *mode == value, enabled) {
-            *mode = value;
-        }
-    }
-    if button(Rect::new(348.0, y, 89.0, 28.0), "Cameras", *cameras, true) {
-        *cameras = !*cameras;
-    }
-    if button(
-        Rect::new(444.0, y, 70.0, 28.0),
-        "Video",
-        *show_video,
-        width >= 570.0,
-    ) {
-        *show_video = !*show_video;
-    }
-    if width >= 715.0
-        && button(
-            Rect::new(width - 178.0, y, 68.0, 28.0),
-            "Fit rig",
-            false,
-            true,
-        )
-    {
-        *orbit = Orbit::new(scene.rig_center, scene.rig_radius);
-    }
-    if width >= 635.0
-        && button(
-            Rect::new(width - 103.0, y, 81.0, 28.0),
-            "Fit scene",
-            false,
-            true,
-        )
-    {
-        *orbit = Orbit::new(scene.center, scene.radius);
-    }
-}
-
-fn timeline_controls(y: f32) -> (Rect, Rect) {
-    (
-        Rect::new(22.0, y + 16.0, 61.0, 30.0),
-        Rect::new(100.0, y + 16.0, (screen_width() - 292.0).max(1.0), 30.0),
-    )
-}
-
-fn timeline(scene: &Scene, playback: &Playback, y: f32) {
-    let width = screen_width();
-    let duration = scene.duration();
-    draw_rectangle(0.0, y, width, BOTTOM, PANEL);
-    draw_line(0.0, y, width, y, 1.0, LINE);
-    let label = if playback.playing { "Pause" } else { "Play" };
-    let (play, track) = timeline_controls(y);
-    button(play, label, playback.playing, duration > 0.0);
-    let progress = if duration > 0.0 {
-        (playback.seconds / duration) as f32
-    } else {
-        0.0
-    };
-    let bar_y = track.y + track.h * 0.5;
-    let cursor = track.x + track.w * progress;
-    draw_rectangle(track.x, bar_y - 2.0, track.w, 4.0, LINE);
-    draw_rectangle(track.x, bar_y - 2.0, track.w * progress, 4.0, PATH);
-    draw_circle(cursor, bar_y, 5.5, PATH);
-
-    let frame = scene.frame_at(playback.seconds);
-    let time = format!("{:.2} / {:.2} s", playback.seconds, duration);
-    draw_text(&time, width - 174.0, y + 28.0, 17.0, TEXT);
-    let position = format!("Frame {} / {}", frame + 1, scene.frames.len());
-    draw_text(&position, width - 174.0, y + 47.0, 15.0, MUTED);
-
-    let legend_y = y + 72.0;
-    legend("Trajectory", PATH, 24.0, legend_y);
-    legend("Left camera", LEFT, 120.0, legend_y);
-    legend("Right camera", RIGHT, 232.0, legend_y);
-    let observed = scene.observations.is_some();
-    if observed {
-        legend("Observed", OBSERVED, 348.0, legend_y);
-    }
-    let baseline = format!("{:.1} mm baseline", scene.baseline * 1_000.0);
-    draw_text(
-        &baseline,
-        if observed { 444.0 } else { 348.0 },
-        legend_y,
-        15.0,
-        MUTED,
-    );
-    if width >= 970.0 {
-        let help = "Drag to orbit  /  Right-drag to pan  /  Scroll to zoom";
-        let help_width = measure_text(help, None, 15, 1.0).width;
-        draw_text(help, width - help_width - 22.0, legend_y, 15.0, MUTED);
-    }
-}
-
-fn legend(label: &str, color: Color, x: f32, y: f32) {
-    draw_circle(x + 4.0, y - 5.0, 3.0, color);
-    draw_text(label, x + 14.0, y, 15.0, MUTED);
-}
-
-fn button(rect: Rect, label: &str, selected: bool, enabled: bool) -> bool {
-    let hovered = enabled && rect.contains(mouse_position().into());
-    let fill = match (selected, hovered) {
-        (true, true) => color_u8!(39, 83, 114, 255),
-        (true, false) => color_u8!(30, 64, 92, 255),
-        (false, true) => color_u8!(31, 47, 65, 255),
-        (false, false) => PANEL,
-    };
-    draw_rectangle(rect.x, rect.y, rect.w, rect.h, fill);
-    draw_rectangle_lines(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        1.0,
-        if selected { PATH } else { LINE },
-    );
-    let text = measure_text(label, None, 16, 1.0);
-    let color = if enabled {
-        TEXT
-    } else {
-        color_u8!(94, 113, 132, 255)
-    };
-    draw_text(
-        label,
-        rect.x + (rect.w - text.width) * 0.5,
-        rect.y + 19.0,
-        16.0,
-        color,
-    );
-    hovered && is_mouse_button_pressed(MouseButton::Left)
 }

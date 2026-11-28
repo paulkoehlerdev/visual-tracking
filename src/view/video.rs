@@ -11,7 +11,10 @@ use macroquad::prelude::*;
 
 use crate::observations::LandmarkObservation;
 
-use super::{BACKGROUND, LEFT, LINE, MUTED, OBSERVED, PANEL, RIGHT, TEXT};
+use super::{
+    scene::{LEFT, RIGHT},
+    ui::{CANVAS, MUTED, OBSERVED, Typography, fill},
+};
 
 pub(super) struct Feed {
     recording: PathBuf,
@@ -36,47 +39,45 @@ impl Feed {
 
     pub fn draw(
         &mut self,
+        ty: &Typography,
         area: Rect,
         frame: usize,
         image_size: Vec2,
-        observations: Option<&[&LandmarkObservation]>,
+        observations: &[LandmarkObservation],
     ) {
-        draw_rectangle(area.x, area.y, area.w, area.h, PANEL);
-        draw_line(area.x, area.y, area.x, area.y + area.h, 1.0, LINE);
-        let x = area.x + 18.0;
-        draw_text("Camera video", x, area.y + 32.0, 23.0, TEXT);
-        let details = observations.map_or_else(
-            || "Rerun track for point overlays".to_owned(),
-            |rows| format!("{} landmarks shown", rows.len()),
-        );
-        draw_text(&details, x, area.y + 51.0, 15.0, MUTED);
+        const LABEL: f32 = 21.0;
+        const GAP: f32 = 16.0;
+        const PADDING: f32 = 14.0;
+
         let streams = self.streams.get_or_insert_with(|| {
             ["left.mp4", "right.mp4"]
                 .map(|file| Stream::open(self.recording.join(file), self.frame_count))
         });
-        let width = (area.w - 36.0).max(1.0);
-        let height = (width * image_size.y / image_size.x).min(((area.h - 138.0) * 0.5).max(1.0));
-        let mut y = area.y + 74.0;
+        let aspect = image_size.x / image_size.y;
+        let max_height = (area.h - GAP) * 0.5 - LABEL - PADDING;
+        let width = (area.w - 2.0 * PADDING).min(max_height * aspect);
+        let height = width / aspect;
+        let stack = 2.0 * (LABEL + height) + GAP;
+        let x = area.center().x - width * 0.5;
+        let mut y = area.y + (area.h - stack) * 0.5;
         for (side, (stream, (name, color))) in streams
             .iter_mut()
-            .zip([("Left camera", LEFT), ("Right camera", RIGHT)])
+            .zip([("Left", LEFT), ("Right", RIGHT)])
             .enumerate()
         {
-            draw_circle(x + 4.0, y - 5.0, 3.0, color);
-            draw_text(name, x + 15.0, y, 17.0, TEXT);
-            if let Some(image) = stream.draw(Rect::new(x, y + 10.0, width, height), frame)
-                && let Some(rows) = observations
-            {
-                for row in rows {
+            draw_circle(x + 3.0, y + 7.0, 3.0, color);
+            ty.label(name, x + 13.0, y + 7.0, 12, MUTED);
+            if let Some(image) = stream.draw(ty, Rect::new(x, y + LABEL, width, height), frame) {
+                for row in observations {
                     if let Some([x, y]) = row.pixel(side)
                         && let Some(point) = video_point(vec2(x, y), image_size, image)
                     {
-                        draw_poly(point.x, point.y, 6, 2.8, 0.0, BACKGROUND);
-                        draw_poly(point.x, point.y, 6, 1.9, 0.0, OBSERVED);
+                        draw_circle(point.x, point.y, 2.6, CANVAS);
+                        draw_circle(point.x, point.y, 1.65, OBSERVED);
                     }
                 }
             }
-            y += height + 39.0;
+            y += LABEL + height + GAP;
         }
     }
 }
@@ -132,10 +133,9 @@ impl Stream {
         }
     }
 
-    fn draw(&mut self, area: Rect, frame: usize) -> Option<Rect> {
+    fn draw(&mut self, ty: &Typography, area: Rect, frame: usize) -> Option<Rect> {
         self.select(frame);
-        draw_rectangle(area.x, area.y, area.w, area.h, BACKGROUND);
-        let image = if let Some((index, texture)) = &self.texture
+        if let Some((index, texture)) = &self.texture
             && *index == frame
         {
             let scale = (area.w / texture.width()).min(area.h / texture.height());
@@ -153,12 +153,18 @@ impl Stream {
             );
             Some(Rect::new(origin.x, origin.y, size.x, size.y))
         } else {
+            fill(area, CANVAS);
             let message = self.error.unwrap_or("Loading frame…");
-            draw_text(message, area.x + 10.0, area.y + 25.0, 15.0, MUTED);
+            let center = area.center();
+            ty.text(
+                message,
+                center.x - ty.width(message, 12) * 0.5,
+                center.y,
+                12,
+                MUTED,
+            );
             None
-        };
-        draw_rectangle_lines(area.x, area.y, area.w, area.h, 1.0, LINE);
-        image
+        }
     }
 
     fn select(&mut self, index: usize) {

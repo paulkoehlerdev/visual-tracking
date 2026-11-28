@@ -10,6 +10,8 @@ pub(crate) struct LandmarkObservation {
     pub left_y_px: Option<f32>,
     pub right_x_px: Option<f32>,
     pub right_y_px: Option<f32>,
+    #[cfg(feature = "tracking")]
+    #[cfg_attr(feature = "viewer", serde(skip_deserializing))]
     pub sift: bool,
 }
 

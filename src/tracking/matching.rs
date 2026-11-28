@@ -3,13 +3,12 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use opencv::{
-    calib3d,
     core::{Mat, Point2f, Vector},
     prelude::*,
 };
 use rayon::prelude::*;
 
-use super::{Calibration, Observation};
+use super::{Calibration, Observation, find_homography, geometry};
 
 #[derive(Clone, Copy)]
 pub(super) struct Match {
@@ -96,10 +95,10 @@ fn verify(
         let points: [Vector<Point2f>; 2] =
             std::array::from_fn(|i| matches.iter().map(|m| m.pixels[i]).collect());
         let mut mask = Mat::default();
-        let model = match calib3d::find_fundamental_mat(
+        let model = match geometry::find_fundamental_mat(
             &points[0],
             &points[1],
-            calib3d::USAC_DEFAULT,
+            geometry::USAC_DEFAULT,
             GEOMETRIC_ERROR,
             0.995,
             500,
@@ -111,7 +110,7 @@ fn verify(
                     && error.message.contains("!model.empty()")
                     && error.message.contains("setModelParameters") =>
             {
-                // Some OpenCV 4 versions assert when USAC fails to fit a model.
+                // Some OpenCV versions assert when USAC fails to fit a model.
                 mask = Mat::default();
                 Mat::default()
             }
@@ -121,11 +120,11 @@ fn verify(
         if model.empty()
             || mask.data_bytes()?.iter().filter(|&&m| m != 0).count() < MIN_PAIR_INLIERS
         {
-            let model = calib3d::find_homography(
+            let model = find_homography(
                 &points[0],
                 &points[1],
                 &mut mask,
-                calib3d::RANSAC,
+                geometry::RANSAC,
                 GEOMETRIC_ERROR,
             )?;
             if model.empty() {
