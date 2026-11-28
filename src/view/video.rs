@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
+use image::Pixel;
 use macroquad::prelude::*;
 
 use crate::observations::LandmarkObservation;
@@ -44,6 +45,7 @@ impl Feed {
         frame: usize,
         image_size: Vec2,
         observations: &[LandmarkObservation],
+        grayscale: bool,
     ) {
         const LABEL: f32 = 21.0;
         const GAP: f32 = 16.0;
@@ -67,7 +69,9 @@ impl Feed {
         {
             draw_circle(x + 3.0, y + 7.0, 3.0, color);
             ty.label(name, x + 13.0, y + 7.0, 12, MUTED);
-            if let Some(image) = stream.draw(ty, Rect::new(x, y + LABEL, width, height), frame) {
+            if let Some(image) =
+                stream.draw(ty, Rect::new(x, y + LABEL, width, height), frame, grayscale)
+            {
                 for row in observations {
                     if let Some([x, y]) = row.pixel(side)
                         && let Some(point) = video_point(vec2(x, y), image_size, image)
@@ -92,8 +96,14 @@ struct Stream {
     // Cache compressed frames by recording order so scrubbing and poses use the same index.
     frames: Vec<Vec<u8>>,
     incoming: Receiver<Result<Vec<u8>>>,
-    texture: Option<(usize, Texture2D)>,
+    displayed: Option<DisplayedFrame>,
     error: Option<&'static str>,
+}
+
+struct DisplayedFrame {
+    index: usize,
+    grayscale: bool,
+    texture: Texture2D,
 }
 
 impl Stream {
@@ -116,7 +126,7 @@ impl Stream {
         Self {
             frames: Vec::new(),
             incoming,
-            texture: None,
+            displayed: None,
             error,
         }
     }
@@ -133,11 +143,13 @@ impl Stream {
         }
     }
 
-    fn draw(&mut self, ty: &Typography, area: Rect, frame: usize) -> Option<Rect> {
-        self.select(frame);
-        if let Some((index, texture)) = &self.texture
-            && *index == frame
+    fn draw(&mut self, ty: &Typography, area: Rect, frame: usize, grayscale: bool) -> Option<Rect> {
+        self.select(frame, grayscale);
+        if let Some(displayed) = &self.displayed
+            && displayed.index == frame
+            && displayed.grayscale == grayscale
         {
+            let texture = &displayed.texture;
             let scale = (area.w / texture.width()).min(area.h / texture.height());
             let size = vec2(texture.width(), texture.height()) * scale;
             let origin = area.point() + (area.size() - size) * 0.5;
@@ -167,25 +179,33 @@ impl Stream {
         }
     }
 
-    fn select(&mut self, index: usize) {
+    fn select(&mut self, index: usize, grayscale: bool) {
         if self
-            .texture
+            .displayed
             .as_ref()
-            .is_some_and(|(frame, _)| *frame == index)
+            .is_some_and(|frame| frame.index == index && frame.grayscale == grayscale)
         {
             return;
         }
         if let Some(bytes) = self.frames.get(index).filter(|bytes| !bytes.is_empty()) {
             match Image::from_file_with_format(bytes, Some(image::ImageFormat::Jpeg)) {
-                Ok(image) => {
-                    if let Some((frame, texture)) = &mut self.texture
-                        && texture.width() == f32::from(image.width)
-                        && texture.height() == f32::from(image.height)
+                Ok(mut image) => {
+                    if grayscale {
+                        grayscale_preview(&mut image);
+                    }
+                    if let Some(frame) = &mut self.displayed
+                        && frame.texture.width() == f32::from(image.width)
+                        && frame.texture.height() == f32::from(image.height)
                     {
-                        texture.update(&image);
-                        *frame = index;
+                        frame.texture.update(&image);
+                        frame.index = index;
+                        frame.grayscale = grayscale;
                     } else {
-                        self.texture = Some((index, Texture2D::from_image(&image)));
+                        self.displayed = Some(DisplayedFrame {
+                            index,
+                            grayscale,
+                            texture: Texture2D::from_image(&image),
+                        });
                     }
                 }
                 Err(error) => {
@@ -195,6 +215,13 @@ impl Stream {
                 }
             }
         }
+    }
+}
+
+fn grayscale_preview(image: &mut Image) {
+    for pixel in image.get_image_data_mut() {
+        let [luma] = image::Rgba(*pixel).to_luma().0;
+        pixel[..3].fill(luma);
     }
 }
 
@@ -304,6 +331,20 @@ fn read_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grayscale_preview_converts_color_and_preserves_neutral_pixels_and_alpha() {
+        let mut image = Image {
+            width: 3,
+            height: 1,
+            bytes: vec![255, 0, 0, 255, 0, 255, 0, 177, 92, 92, 92, 128],
+        };
+        grayscale_preview(&mut image);
+        assert_eq!(
+            image.bytes,
+            [54, 54, 54, 255, 182, 182, 182, 177, 92, 92, 92, 128]
+        );
+    }
 
     #[test]
     fn maps_pixel_centers_into_the_displayed_image() {

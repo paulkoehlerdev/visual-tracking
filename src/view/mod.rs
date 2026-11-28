@@ -34,6 +34,7 @@ struct Layers {
     cloud: bool,
     cameras: bool,
     video: bool,
+    grayscale: bool,
 }
 
 struct Playback {
@@ -196,6 +197,7 @@ async fn display(scene: Scene, recording: PathBuf) {
         cloud: true,
         cameras: true,
         video: true,
+        grayscale: false,
     };
     let mut feed = Feed::new(recording, scene.frames.len());
     let mut orbit = Orbit::new(scene.center, scene.radius, scene.view_basis);
@@ -234,6 +236,7 @@ async fn display(scene: Scene, recording: PathBuf) {
         match action {
             Some(Action::ToggleCloud) => layers.cloud = !layers.cloud,
             Some(Action::ToggleCameras) => layers.cameras = !layers.cameras,
+            Some(Action::ToggleGrayscale) => layers.grayscale = !layers.grayscale,
             Some(Action::ToggleVideo) => {
                 layers.video = !layers.video;
                 layout = Layout::new(size, layers.video, sidebar.width);
@@ -287,7 +290,14 @@ async fn display(scene: Scene, recording: PathBuf) {
 
         set_default_camera();
         if let Some(area) = layout.feeds {
-            feed.draw(&ty, area, frame, scene.image_size, observations);
+            feed.draw(
+                &ty,
+                area,
+                frame,
+                scene.image_size,
+                observations,
+                layers.grayscale,
+            );
         }
         layout.draw(&ty, &layers, mouse, resizing);
         layout.timeline.draw(&ty, &scene, &playback, mouse);
