@@ -1,8 +1,9 @@
 """Extract stereo SIFT features and render their image coordinates as a video."""
 
 import os
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
+from functools import lru_cache
 from os.path import relpath
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +25,7 @@ type FeatureArchive = dict[
     str, NDArray[np.float32 | np.float64 | np.int32 | np.int64 | np.uint8]
 ]
 type FeatureArtifact = Literal["archive", "matches", "keyframe_matches", "overlay", "pose_plot"]
+type GrayFrameOverrides = Mapping[tuple[CameraSide, int], NDArray[np.uint8]]
 
 
 _FEATURES_DIR = Path(__file__).resolve().parents[1] / "data" / "features"
@@ -53,7 +55,59 @@ def write_feature_output(sequence_name: str, artifact: FeatureArtifact) -> Gener
         staged_file.replace(path)
 
 
-def extract_sift_features(dataset: DatasetLoader) -> FeatureArchive:
+def deblur_tracking_frames(dataset: DatasetLoader) -> GrayFrameOverrides:
+    """Apply mild regularized deconvolution to stereo pairs with a local drop in sharpness."""
+    videos = (dataset.get_left_video(), dataset.get_right_video())
+    scores = np.array([
+        [cv2.Laplacian(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), cv2.CV_32F).var() for frame in video]
+        for video in videos
+    ], dtype=np.float64)
+    # Compare each camera against itself over roughly one second.
+    radius = max(1, round(dataset.calibration.fps / 2))
+    padded = np.pad(scores, ((0, 0), (radius, radius)), mode="edge")
+    local_scores = np.lib.stride_tricks.sliding_window_view(padded, 2 * radius + 1, axis=1)
+    local_median = np.median(local_scores, axis=-1)
+    low_sharpness = (scores < 0.95 * local_median).any(axis=0)
+
+    overrides = {}
+    for camera, video in zip(CameraSides, videos, strict=True):
+        for frame_index in np.flatnonzero(low_sharpness):
+            gray = cv2.cvtColor(video[frame_index], cv2.COLOR_BGR2GRAY)
+            overrides[camera, frame_index] = _deconvolve_gray(gray)
+    return overrides
+
+
+@lru_cache(maxsize=4)
+def _deblur_filter(height: int, width: int) -> NDArray[np.float64]:
+    """Build a regularized inverse for a centered 0.65 px Gaussian blur kernel."""
+    fy = np.fft.fftfreq(height)[:, None]
+    fx = np.fft.rfftfreq(width)
+    transfer = np.exp(-2 * (np.pi * 0.65)**2 * (fy**2 + fx**2))
+    noise_floor = 0.06
+    return (1 + noise_floor) * transfer / (transfer**2 + noise_floor)
+
+
+def _deconvolve_gray(gray: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    # Reflect the edges before applying the FFT to suppress wraparound artifacts.
+    pad = 16
+    padded = np.pad(gray, pad_width=pad, mode="reflect")
+    spectrum = np.fft.rfft2(padded)
+    restored = np.fft.irfft2(spectrum * _deblur_filter(*padded.shape), s=padded.shape, axes=(0, 1))
+    restored = restored[pad:-pad, pad:-pad]
+    return np.clip(np.rint(restored), 0, 255).astype(np.uint8)
+
+
+def tracking_gray_frame(
+    frame: NDArray[np.uint8], camera: CameraSide, frame_index: int, overrides: GrayFrameOverrides | None,
+) -> NDArray[np.uint8]:
+    """Use the same grayscale pixels for feature extraction and patch matching."""
+    restored = overrides.get((camera, frame_index)) if overrides is not None else None
+    return restored if restored is not None else cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+
+def extract_sift_features(
+    dataset: DatasetLoader, *, gray_overrides: GrayFrameOverrides | None = None,
+) -> FeatureArchive:
     """Extract OpenCV's default SIFT features in original image coordinates."""
     timestamps = dataset.get_timestamps()
     if not np.isfinite(timestamps).all() or not np.all(np.diff(timestamps) > 0):
@@ -64,13 +118,14 @@ def extract_sift_features(dataset: DatasetLoader) -> FeatureArchive:
     videos = (dataset.get_left_video(), dataset.get_right_video())
     for camera, video in zip(CameraSides, videos, strict=True):
         image_size = dataset.calibration.camera(camera).image_size
-        arrays = _extract_camera(video, camera, image_size, sift)
+        arrays = _extract_camera(video, camera, image_size, sift, gray_overrides=gray_overrides)
         features.update({f"{camera}_{key}": values for key, values in arrays.items()})
     return features
 
 
 def _extract_camera(
-    video: NDArray[np.uint8], camera: CameraSide, image_size: tuple[int, int], sift: cv2.SIFT
+    video: NDArray[np.uint8], camera: CameraSide, image_size: tuple[int, int], sift: cv2.SIFT, *,
+    gray_overrides: GrayFrameOverrides | None = None,
 ) -> FeatureArchive:
     width, height = image_size
     if video.shape[1:3] != (height, width):
@@ -78,8 +133,8 @@ def _extract_camera(
 
     keypoint_batches: list[NDArray[np.float32]] = []
     descriptor_batches: list[NDArray[np.float32]] = []
-    for frame in video:
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    for frame_index, frame in enumerate(video):
+        gray = tracking_gray_frame(frame, camera, frame_index, gray_overrides)
         keypoints, descriptors = sift.detectAndCompute(gray, None)
         keypoint_batches.append(
             np.asarray(
@@ -121,9 +176,10 @@ def save_feature_archive(sequence_name: str, features: FeatureArchive) -> None:
         np.savez_compressed(path, allow_pickle=False, **features)
 
 
-def write_feature_overlay(dataset: DatasetLoader) -> None:
-    """Render full-color stereo frames with keypoints from the saved archive."""
-    with np.load(feature_path(dataset.sequence_name, "archive"), allow_pickle=False) as archive:
+def write_feature_overlay(dataset: DatasetLoader, *, sequence_name: str | None = None) -> None:
+    """Render original color frames with keypoints from the selected feature archive."""
+    sequence_name = dataset.sequence_name if sequence_name is None else sequence_name
+    with np.load(feature_path(sequence_name, "archive"), allow_pickle=False) as archive:
         if not np.array_equal(archive["timestamp_ms"], dataset.get_timestamps()):
             raise ValueError("The feature archive timestamps differ from the sequence.")
         offsets = {camera: archive[f"{camera}_offsets"] for camera in CameraSides}
@@ -144,7 +200,7 @@ def write_feature_overlay(dataset: DatasetLoader) -> None:
     size = (int(sum(widths)), int(heights[0]))
     left_width = int(widths[0])
     fps = dataset.calibration.fps
-    with write_feature_output(dataset.sequence_name, "overlay") as path:
+    with write_feature_output(sequence_name, "overlay") as path:
         writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"avc1"), fps, size)
         try:
             if not writer.isOpened():

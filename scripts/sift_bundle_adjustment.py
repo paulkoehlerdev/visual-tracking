@@ -1,8 +1,10 @@
-"""Refine a stereo trajectory and its landmarks using shared pixel observations."""
+"""Refine a stereo trajectory and landmarks with pixel observations and optional IMU data."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 from scipy import sparse
@@ -12,11 +14,15 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial.transform import Rotation
 
 if __package__:
-    from scripts.dataset import StereoCalibration
+    from scripts.dataset import CameraSides, DatasetLoader, StereoCalibration
+    from scripts.imu_preintegration import ImuIntervals, preintegrate_imu
+    from scripts.sift_features import GrayFrameOverrides, tracking_gray_frame
     from scripts.sift_matching import MatchArchive
     from scripts.sift_pose import RigTrajectory, _triangulate_stereo
 else:
-    from dataset import StereoCalibration
+    from dataset import CameraSides, DatasetLoader, StereoCalibration
+    from imu_preintegration import ImuIntervals, preintegrate_imu
+    from sift_features import GrayFrameOverrides, tracking_gray_frame
     from sift_matching import MatchArchive
     from sift_pose import RigTrajectory, _triangulate_stereo
 
@@ -26,6 +32,11 @@ type IndexArray = NDArray[np.int32 | np.intp]
 
 _LINK_ERROR_PX = 4.0
 _TRACK_ERROR_PX = 6.0
+_PATCH_WIDTH_PX = 15
+_PATCH_MAX_FRAME_GAP = 3
+_PATCH_MAX_SHIFT_PX = 2.0
+_PATCH_MAX_ROUND_TRIP_PX = 0.5
+_PATCH_MAX_STEREO_ROW_ERROR_PX = 1.5
 
 # Scales for small corrections to the supplied rectified camera model.
 _FOCAL_LOG_SCALE = 0.01
@@ -35,6 +46,16 @@ _BASELINE_DIRECTION_SCALE_RAD = np.deg2rad(0.2)
 _CALIBRATION_LIMIT = 3.0
 _CALIBRATION_PARAMETER_COUNT = 13
 _REPROJECTION_SCALE_PX = 2.0
+
+# Residual scales for a roughly 33 ms interval in the supplied recordings.
+_IMU_ROTATION_SCALE_RAD = np.deg2rad(0.05)
+_IMU_POSITION_SCALE_M = 0.0001
+_IMU_VELOCITY_SCALE_MPS = 0.004
+_GRAVITY_MPS2 = 9.80665
+_GRAVITY_SCALE_MPS2 = 0.05
+# Zero-centered prior scales for the already-calibrated IMU readings.
+_GYRO_BIAS_SCALE_RAD_S = np.deg2rad(0.5)
+_ACCEL_BIAS_SCALE_MPS2 = 0.10
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +71,17 @@ class BundleTracks:
 
 
 @dataclass(frozen=True, slots=True)
+class ImuEstimate:
+    """World-frame gravity and recording-wide offsets along the IMU sensor axes."""
+
+    gravity_mps2: FloatArray
+    gyro_bias_rad_s: FloatArray
+    accel_bias_mps2: FloatArray
+
+
+@dataclass(frozen=True, slots=True)
 class BundleAdjustment:
-    """Left-camera poses and the effective stereo calibration used to fit them."""
+    """Fitted left-camera poses, calibration, landmarks and optional IMU estimate."""
 
     world_from_rig: FloatArray
     intrinsics: FloatArray
@@ -59,6 +89,109 @@ class BundleAdjustment:
     refined_frames: IndexArray
     reprojection_rmse_px: float
     converged: bool
+    landmarks: FloatArray | None = None
+    imu_estimate: ImuEstimate | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _BundleImu:
+    intervals: ImuIntervals
+    left_from_imu: FloatArray
+    frames: IndexArray
+    first: IndexArray
+    second: IndexArray
+    weight: float
+
+    @staticmethod
+    def estimate(state: FloatArray) -> ImuEstimate:
+        return ImuEstimate(*state[-9:].reshape(3, 3))
+
+    def _world_from_imu(self, left_from_world: FloatArray) -> tuple[FloatArray, FloatArray]:
+        left = left_from_world[self.frames]
+        world_from_left = left[:, :3, :3].transpose(0, 2, 1)
+        return (
+            world_from_left @ self.left_from_imu[:3, :3],
+            (world_from_left @ (self.left_from_imu[:3, 3] - left[:, :3, 3])[..., None])[..., 0],
+        )
+
+    def initial_state(self, left_from_world: FloatArray) -> FloatArray:
+        rotation, position = self._world_from_imu(left_from_world)
+        dt = self.intervals.duration_s[:, None]
+        start_rotation = rotation[self.first]
+        delta_velocity = (start_rotation @ self.intervals.velocity[..., None])[..., 0]
+        delta_position = (start_rotation @ self.intervals.position[..., None])[..., 0]
+        down = -np.median(delta_velocity / dt, axis=0)
+        down_norm = np.linalg.norm(down)
+        gravity = _GRAVITY_MPS2 * (down / down_norm if down_norm > 1e-6 else np.array([0, 1, 0]))
+        initial_velocity = (position[self.second] - position[self.first] - delta_position) / dt - 0.5 * gravity * dt
+        final_velocity = initial_velocity + delta_velocity + gravity * dt
+        velocities = np.zeros((len(self.frames), 3))
+        np.add.at(velocities, self.first, initial_velocity)
+        np.add.at(velocities, self.second, final_velocity)
+        counts = np.bincount(np.r_[self.first, self.second], minlength=len(self.frames))
+        return np.r_[(velocities / counts[:, None]).ravel(), gravity, np.zeros(6)]
+
+    def residuals(self, left_from_world: FloatArray, state: FloatArray) -> FloatArray:
+        rotation, position = self._world_from_imu(left_from_world)
+        first, second = self.first, self.second
+        imu_from_world = rotation[first].transpose(0, 2, 1)
+        velocity = state[:-9].reshape(-1, 3)
+        estimate = self.estimate(state)
+        gravity = estimate.gravity_mps2
+        measured_rotation, measured_velocity, measured_position = self.intervals.integrate_with_bias(
+            estimate.gyro_bias_rad_s, estimate.accel_bias_mps2,
+        )
+        dt = self.intervals.duration_s[:, None]
+        # Express motion between the endpoint states in the starting IMU frame.
+        relative_rotation = imu_from_world @ rotation[second]
+        rotation_error = Rotation.from_matrix(measured_rotation.transpose(0, 2, 1) @ relative_rotation).as_rotvec()
+        delta_position = position[second] - position[first] - (velocity[first] + 0.5 * gravity * dt) * dt
+        delta_velocity = velocity[second] - velocity[first] - gravity * dt
+        position_error = (imu_from_world @ delta_position[..., None])[..., 0] - measured_position
+        velocity_error = (imu_from_world @ delta_velocity[..., None])[..., 0] - measured_velocity
+        errors = np.column_stack((
+            rotation_error / _IMU_ROTATION_SCALE_RAD,
+            position_error / _IMU_POSITION_SCALE_M,
+            velocity_error / _IMU_VELOCITY_SCALE_MPS,
+        ))
+        gravity_error = (np.linalg.norm(gravity) - _GRAVITY_MPS2) / _GRAVITY_SCALE_MPS2
+        return np.r_[
+            self.weight * errors.ravel(),
+            gravity_error,
+            estimate.gyro_bias_rad_s / _GYRO_BIAS_SCALE_RAD_S,
+            estimate.accel_bias_mps2 / _ACCEL_BIAS_SCALE_MPS2,
+        ]
+
+    def dependencies(self, pose_indices: IndexArray, state_offset: int) -> sparse.csr_matrix:
+        """Map each factor to its two poses and velocities plus shared gravity and biases."""
+        factor_rows = np.arange(9 * len(self.first)).reshape(-1, 9)
+        rows, columns = [], []
+        for endpoint in (self.first, self.second):
+            indices = pose_indices[self.frames[endpoint]]
+            movable = indices >= 0
+            rows.append(np.repeat(factor_rows[movable].ravel(), 6))
+            pose_columns = 6 * indices[movable, None] + np.arange(6)
+            columns.append(np.repeat(pose_columns, factor_rows.shape[1], axis=0).ravel())
+        for endpoint, dependent_rows in ((self.first, factor_rows[:, 3:]), (self.second, factor_rows[:, 6:])):
+            rows.append(np.repeat(dependent_rows.ravel(), 3))
+            velocity_columns = state_offset + 3 * endpoint[:, None] + np.arange(3)
+            columns.append(np.repeat(velocity_columns, dependent_rows.shape[1], axis=0).ravel())
+        gravity_columns, gyro_columns, accel_columns = (
+            state_offset + 3 * len(self.frames) + np.arange(9)
+        ).reshape(3, 3)
+        for dependent_rows, shared_columns in (
+            (factor_rows.ravel(), gyro_columns),
+            (factor_rows[:, 3:].ravel(), np.r_[gravity_columns, accel_columns]),
+        ):
+            rows.append(np.repeat(dependent_rows, len(shared_columns)))
+            columns.append(np.tile(shared_columns, len(dependent_rows)))
+        rows.extend((np.full(3, factor_rows.size), factor_rows.size + np.arange(1, 7)))
+        columns.extend((gravity_columns, np.r_[gyro_columns, accel_columns]))
+        row_indices = np.concatenate(rows)
+        return sparse.coo_matrix(
+            (np.ones(len(row_indices), dtype=bool), (row_indices, np.concatenate(columns))),
+            shape=(factor_rows.size + 7, accel_columns[-1] + 1),
+        ).tocsr()
 
 
 def _project_points(points, projections):
@@ -270,6 +403,112 @@ def build_bundle_tracks(
     )
 
 
+def refine_bundle_track_pixels(
+    dataset: DatasetLoader, tracks: BundleTracks | None, *, gray_overrides: GrayFrameOverrides | None = None,
+) -> BundleTracks | None:
+    """Refine verified observations in short temporal spans and rectified stereo pairs.
+
+    Each temporal span uses one fixed same-camera anchor. Stereo alignment uses
+    the left observation after temporal refinement. Unreliable patch matches
+    keep their original coordinates so both bundle solves use the same tracks.
+    """
+    if tracks is None or not len(tracks.pixels):
+        return tracks
+
+    videos = (dataset.get_left_video(), dataset.get_right_video())
+    image_count = 2 * len(tracks.initial_world_from_left)
+    image_ids = 2 * tracks.frames + tracks.sides
+    pixels = tracks.pixels.copy()
+
+    @lru_cache(maxsize=24)
+    def gray_image(image_id: int) -> NDArray[np.uint8]:
+        frame, side = divmod(image_id, 2)
+        return tracking_gray_frame(videos[side][frame], CameraSides[side], frame, gray_overrides)
+
+    def refine_pairs(sources: IndexArray, targets: IndexArray, *, stereo: bool = False) -> None:
+        if not len(targets):
+            return
+        pair_ids = image_ids[sources] * image_count + image_ids[targets]
+        order = np.argsort(pair_ids)
+        sorted_pairs = pair_ids[order]
+        boundaries = np.flatnonzero(sorted_pairs[1:] != sorted_pairs[:-1]) + 1
+        for group in np.split(order, boundaries):
+            source_image, target_image = divmod(int(pair_ids[group[0]]), image_count)
+            source_xy = pixels[sources[group]].astype(np.float32)
+            target_ids = targets[group]
+            target_xy = tracks.pixels[target_ids].astype(np.float32)
+            corrected, keep = _align_patches(gray_image(source_image), gray_image(target_image), source_xy, target_xy)
+            if stereo:
+                # Check the rectified geometry without forcing the right point onto a scanline.
+                keep &= np.abs(source_xy[:, 1] - corrected[:, 1]) <= _PATCH_MAX_STEREO_ROW_ERROR_PX
+                keep &= source_xy[:, 0] > corrected[:, 0]
+            pixels[target_ids[keep]] = corrected[keep]
+
+    # Track construction guarantees at most one observation per landmark and image.
+    keys = tracks.point_ids * image_count + image_ids
+    by_key = np.argsort(keys)
+    right = np.flatnonzero(tracks.sides == 1)
+    left = by_key[np.searchsorted(keys, keys[right] - 1, sorter=by_key)]
+    paired = keys[left] == keys[right] - 1
+    stereo_sources, stereo_targets = left[paired], right[paired]
+
+    by_track = np.lexsort((tracks.frames, tracks.point_ids, tracks.sides))
+    temporal_sources = np.empty(len(pixels), dtype=np.intp)
+    anchor = by_track[0]
+    for observation in by_track:
+        if (
+            tracks.sides[observation] != tracks.sides[anchor]
+            or tracks.point_ids[observation] != tracks.point_ids[anchor]
+            or tracks.frames[observation] - tracks.frames[anchor] > _PATCH_MAX_FRAME_GAP
+        ):
+            anchor = observation
+        temporal_sources[observation] = anchor
+    use_temporal = temporal_sources != np.arange(len(pixels))
+    use_temporal[stereo_targets] = False
+    temporal_targets = np.flatnonzero(use_temporal)
+    refine_pairs(temporal_sources[temporal_targets], temporal_targets)
+    refine_pairs(stereo_sources, stereo_targets, stereo=True)
+    return replace(tracks, pixels=pixels)
+
+
+def _align_patches(
+    source_image: NDArray[np.uint8], target_image: NDArray[np.uint8],
+    source_xy: NDArray[np.float32], target_xy: NDArray[np.float32],
+) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
+    """Run small, bidirectional Lucas–Kanade updates from the SIFT coordinates."""
+    margin = _PATCH_WIDTH_PX // 2 + 1
+    source_limit = np.array(source_image.shape[::-1]) - margin
+    target_limit = np.array(target_image.shape[::-1]) - margin
+    inside = ((source_xy >= margin) & (source_xy < source_limit)).all(axis=1)
+    inside &= ((target_xy >= margin) & (target_xy < target_limit)).all(axis=1)
+    candidates = np.flatnonzero(inside)
+    corrected = target_xy.copy()
+    keep = np.zeros(len(target_xy), dtype=bool)
+    if not len(candidates):
+        return corrected, keep
+
+    options = dict(
+        winSize=(_PATCH_WIDTH_PX, _PATCH_WIDTH_PX), maxLevel=0,
+        criteria=(cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 30, 0.01),
+        flags=cv2.OPTFLOW_USE_INITIAL_FLOW,
+    )
+    source = source_xy[candidates]
+    target = target_xy[candidates]
+    forward, status, _ = cv2.calcOpticalFlowPyrLK(source_image, target_image, source, target.copy(), **options)
+    valid = status.ravel().astype(bool) & (np.linalg.norm(forward - target, axis=1) <= _PATCH_MAX_SHIFT_PX)
+    valid &= ((forward >= margin) & (forward < target_limit)).all(axis=1)
+    candidates = candidates[valid]
+    if not len(candidates):
+        return corrected, keep
+
+    source, forward = source[valid], forward[valid]
+    backward, status, _ = cv2.calcOpticalFlowPyrLK(target_image, source_image, forward, source.copy(), **options)
+    valid = status.ravel().astype(bool) & (np.linalg.norm(backward - source, axis=1) <= _PATCH_MAX_ROUND_TRIP_PX)
+    keep[candidates[valid]] = True
+    corrected[candidates[valid]] = forward[valid]
+    return corrected, keep
+
+
 def _stereo_transform(calibration: StereoCalibration) -> FloatArray:
     transform = calibration.left_from_right
     if transform is None or not np.isfinite(transform).all() or np.linalg.norm(transform[:3, 3]) == 0:
@@ -367,9 +606,50 @@ def compare_bundle_adjustments(
         print("No pose connected to the origin has enough shared landmarks to refine.")
         return fallback, fallback
 
-    fixed, geometry = _adjust_bundle(tracks, movable, fallback)
-    refined, _ = _adjust_bundle(tracks, movable, fixed, initial_geometry=geometry)
+    fixed = _adjust_bundle(tracks, movable, fallback)
+    refined = _adjust_bundle(tracks, movable, fixed, refine_calibration=True)
     return fixed, refined
+
+
+def refine_bundle_with_imu(
+    dataset: DatasetLoader,
+    poses: RigTrajectory,
+    tracks: BundleTracks | None,
+    visual_bundle: BundleAdjustment,
+    *,
+    weight: float = 1.0,
+) -> BundleAdjustment | None:
+    """Refine a visual fit with consecutive-frame IMU factors and shared bias estimates."""
+    if not np.isfinite(weight) or weight < 0:
+        raise ValueError("IMU weight must be finite and nonnegative.")
+    if weight == 0 or tracks is None or not len(visual_bundle.refined_frames):
+        return None
+    calibration = dataset.calibration
+    left_from_imu = calibration.left_from_imu
+    if left_from_imu is None or not np.isfinite(left_from_imu).all():
+        print("No usable IMU-to-left-camera calibration.")
+        return None
+    if not np.array_equal(dataset.get_timestamps(), poses.timestamp_ms):
+        raise ValueError("IMU bundle adjustment needs the dataset and pose timestamps to match.")
+
+    # Form candidates in the full recording so a missing pose never joins nonadjacent frames.
+    supported = np.zeros(len(poses.timestamp_ms), dtype=bool)
+    supported[0] = True
+    supported[visual_bundle.refined_frames] = True
+    start_frames = np.flatnonzero(supported[:-1] & supported[1:])
+    samples = dataset.get_imu()[["timestamp_ms", "ax", "ay", "az", "gx", "gy", "gz"]].to_numpy(dtype=float)
+    intervals = preintegrate_imu(
+        poses.timestamp_ms, samples, start_frames, frame_period_ms=1000 / calibration.fps,
+    )
+    if intervals is None:
+        print("No consecutive bundle poses have a complete IMU interval.")
+        return None
+    frames, indices = np.unique(np.r_[intervals.start_frames, intervals.start_frames + 1], return_inverse=True)
+    first, second = np.split(indices, 2)
+    print(f"Using IMU factors for {len(first):,}/{len(start_frames):,} consecutive bundle-pose pairs.")
+    imu = _BundleImu(intervals, left_from_imu, frames, first, second, weight)
+    result = _adjust_bundle(tracks, visual_bundle.refined_frames, visual_bundle, imu=imu)
+    return None if result is visual_bundle else result
 
 
 def _adjust_bundle(
@@ -377,29 +657,34 @@ def _adjust_bundle(
     movable: IndexArray,
     previous: BundleAdjustment,
     *,
-    initial_geometry: FloatArray | None = None,
-) -> tuple[BundleAdjustment, FloatArray]:
+    refine_calibration: bool = False,
+    imu: _BundleImu | None = None,
+) -> BundleAdjustment:
     frames, sides, point_ids = tracks.frames, tracks.sides, tracks.point_ids
     nominal_intrinsics = previous.intrinsics
     nominal_left_from_right = previous.left_from_right
     supported = np.unique(frames)
     left_from_world = np.full_like(tracks.initial_world_from_left, np.nan)
-    left_from_world[supported] = np.linalg.inv(tracks.initial_world_from_left[supported])
-    refine_calibration = initial_geometry is not None
-    if initial_geometry is None:
-        initial_poses = np.column_stack((
-            Rotation.from_matrix(left_from_world[movable, :3, :3]).as_rotvec(),
-            left_from_world[movable, :3, 3],
-        ))
-        initial_geometry = np.r_[initial_poses.ravel(), tracks.points.ravel()]
+    left_from_world[supported] = np.linalg.inv(previous.world_from_rig[supported])
+    initial_poses = np.column_stack((
+        Rotation.from_matrix(left_from_world[movable, :3, :3]).as_rotvec(),
+        left_from_world[movable, :3, 3],
+    ))
+    initial_points = tracks.points if previous.landmarks is None else previous.landmarks
+    initial_geometry = np.r_[initial_poses.ravel(), initial_points.ravel()]
     pose_value_count = 6 * len(movable)
     geometry_value_count = len(initial_geometry)
     correction_count = _CALIBRATION_PARAMETER_COUNT if refine_calibration else 0
-    initial = np.r_[initial_geometry, np.zeros(correction_count)]
+    imu_offset = geometry_value_count + correction_count
+    imu_state = imu.initial_state(left_from_world) if imu is not None else np.empty(0)
+    initial = np.r_[initial_geometry, np.zeros(correction_count), imu_state]
 
     pose_indices = np.full(len(previous.world_from_rig), -1, dtype=np.int32)
     pose_indices[movable] = np.arange(len(movable), dtype=np.int32)
     jac_sparsity = _observation_dependencies(tracks, movable, pose_indices, refine_calibration)
+    if imu is not None:
+        padded = sparse.hstack((jac_sparsity, sparse.csr_matrix((jac_sparsity.shape[0], len(imu_state)))))
+        jac_sparsity = sparse.vstack((padded, imu.dependencies(pose_indices, imu_offset)), format="csr")
     nominal_projections = _stereo_projections(nominal_intrinsics, nominal_left_from_right)
     if refine_calibration:
         baseline_tangent = null_space(nominal_left_from_right[None, :3, 3])
@@ -412,7 +697,7 @@ def _adjust_bundle(
     def residuals(parameters):
         set_poses(parameters)
         camera_projections = nominal_projections
-        corrections = parameters[geometry_value_count:]
+        corrections = parameters[geometry_value_count:imu_offset]
         if refine_calibration:
             intrinsics, left_from_right = _refine_stereo_model(
                 corrections, nominal_intrinsics, nominal_left_from_right, baseline_tangent
@@ -421,23 +706,31 @@ def _adjust_bundle(
         projections = camera_projections[None] @ left_from_world[:, None]
         xyz = parameters[pose_value_count:geometry_value_count].reshape(-1, 3)
         xy, _ = _project_points(xyz[point_ids], projections[frames, sides])
-        return np.r_[(xy - tracks.pixels).ravel(), corrections]
+        pixels_and_calibration = np.r_[(xy - tracks.pixels).ravel(), corrections]
+        if imu is None:
+            return pixels_and_calibration
+        return np.r_[pixels_and_calibration, imu.residuals(left_from_world, parameters[imu_offset:])]
 
     mode = "Refine calibration" if refine_calibration else "Fixed calibration"
+    if imu is not None:
+        mode = "IMU-assisted bundle adjustment"
     print(f"{mode} with {len(movable):,} rig poses, {len(tracks.points):,} landmarks, and {len(frames):,} observations.")
-    limit = np.r_[np.full(geometry_value_count, np.inf), np.full(correction_count, _CALIBRATION_LIMIT)]
+    limit = np.full(len(initial), np.inf)
+    limit[geometry_value_count:imu_offset] = _CALIBRATION_LIMIT
     initial_residuals = residuals(initial)
     fit = least_squares(
         residuals, initial, jac_sparsity=jac_sparsity, x_scale="jac", bounds=(-limit, limit),
         loss="soft_l1", f_scale=_REPROJECTION_SCALE_PX,
-        tr_options={"maxiter": 40}, ftol=1e-3, max_nfev=60, verbose=1,
+        tr_options={"maxiter": 60 if imu is not None else 40},
+        # Pose changes from the IMU may be small relative to the total pixel cost.
+        ftol=5e-5 if imu is not None else 1e-3, max_nfev=40 if imu is not None else 60, verbose=1,
     )
     initial_cost = _REPROJECTION_SCALE_PX**2 * np.sum(
         np.hypot(1.0, initial_residuals / _REPROJECTION_SCALE_PX) - 1.0
     )
     if not np.isfinite(fit.x).all() or not np.isfinite(fit.cost) or fit.cost >= initial_cost:
-        print("The adjustment did not reduce the reprojection objective. Using the input model.")
-        return previous, initial_geometry
+        print("The adjustment did not reduce the objective. Using the input model.")
+        return previous
 
     pixel_residual_count = 2 * len(frames)
     before = np.linalg.norm(initial_residuals[:pixel_residual_count]) / np.sqrt(len(frames))
@@ -446,11 +739,14 @@ def _adjust_bundle(
     intrinsics, left_from_right = nominal_intrinsics, nominal_left_from_right
     if refine_calibration:
         intrinsics, left_from_right = _refine_stereo_model(
-            fit.x[geometry_value_count:], nominal_intrinsics, nominal_left_from_right, baseline_tangent
+            fit.x[geometry_value_count:imu_offset], nominal_intrinsics, nominal_left_from_right, baseline_tangent
         )
 
     set_poses(fit.x)
     world_from_left = previous.world_from_rig.copy()
     world_from_left[movable] = np.linalg.inv(left_from_world[movable])
-    result = BundleAdjustment(world_from_left, intrinsics, left_from_right, movable, float(after), fit.success)
-    return result, fit.x[:geometry_value_count]
+    landmarks = fit.x[pose_value_count:geometry_value_count].reshape(-1, 3)
+    estimate = imu.estimate(fit.x[imu_offset:]) if imu is not None else None
+    return BundleAdjustment(
+        world_from_left, intrinsics, left_from_right, movable, float(after), fit.success, landmarks, estimate,
+    )

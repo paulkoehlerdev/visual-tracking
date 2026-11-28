@@ -226,9 +226,12 @@ def evaluate_task1(reference_dir: Path, teams: Mapping[str, Path]) -> list[TeamS
     if not valid.any():
         return [TeamScore(team, 0, None, None, 0.0) for team in teams]
 
-    missing = [sequence for sequence, covered in zip(_TASK1_SEQUENCES, valid.any(axis=0), strict=True) if not covered]
+    missing = [
+        sequence for sequence, covered in zip(_TASK1_SEQUENCES, valid.any(axis=0), strict=True)
+        if not covered
+    ]
     if missing:
-        raise ValueError(f"No team has a valid recording for {', '.join(missing)}. The rubric gives no penalty for this case.")
+        raise ValueError(f"Cannot compute worst-valid penalties for {', '.join(missing)}. Every team is missing or invalid.")
 
     worst = np.nanmax(errors, axis=0)
     overall = np.where(valid[:, :, None], errors, worst).mean(axis=1)
@@ -239,7 +242,6 @@ def evaluate_task1(reference_dir: Path, teams: Mapping[str, Path]) -> list[TeamS
     scores[eligible] = np.minimum(1.0, best / floored).mean(axis=1)
     results = [
         TeamScore(team, int(count), float(position), float(orientation), float(score))
-        if count else TeamScore(team, 0, None, None, 0.0)
         for team, count, (position, orientation), score in zip(teams, counts, overall, scores, strict=True)
     ]
     return sorted(results, key=lambda result: (-result.score, result.team))
