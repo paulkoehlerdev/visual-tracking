@@ -6,7 +6,7 @@ default-run = "track"
 
 [features]
 default = ["tracking"]
-tracking = ["dep:faer", "dep:opencv", "dep:rayon", "dep:serde", "dep:serde_json", "dep:tempfile"]
+tracking = ["dep:faer", "dep:metal", "dep:opencv", "dep:rayon", "dep:serde", "dep:serde_json", "dep:tempfile"]
 viewer = ["dep:image", "dep:macroquad", "dep:serde", "dep:serde_json"]
 
 [dependencies]
@@ -22,6 +22,9 @@ rayon = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 tempfile = { version = "3", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.33", optional = true }
 
 [[bin]]
 name = "track"

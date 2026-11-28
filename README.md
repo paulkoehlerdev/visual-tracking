@@ -31,8 +31,10 @@ target/release/score "$recording/trajectory.txt" data/results/seq01/trajectory.t
 - `pose_status.csv` gives the source of each pose. `tracked` means the frame had visual support. `interpolated` fills a gap between tracked frames, and `held` reuses the nearest tracked pose at a recording boundary. The `_gyro` suffix means the fill uses gyro rotation.
 - `pointcloud.ply` contains the sparse stereo landmarks in the same coordinate frame, with grayscale vertex colors.
 - `observations.csv` links measured pixels to the zero-based frame and vertex indices. Coordinates are blank for a camera that did not observe that landmark.
-- RootSIFT matching runs on the CPU using OpenCV.
+- OpenCV extracts RootSIFT descriptors on the CPU. On Apple silicon, Metal searches for reciprocal descriptor matches. The CPU uses OpenCV's FLANN indexes when Metal is unavailable.
 - The tracker reports the fitted disparity correction in pixels. Add this value to the disparity computed with the supplied intrinsics. The fit keeps the metric baseline fixed and uses only the recording's measurements.
+
+Pass `--refine-radial-distortion` to fit and report a residual `k1` for each rectified camera. Bundle adjustment applies `1 + k1 * r²` to normalized image coordinates, with a prior centered at zero.
 
 ### Sensor timestamps
 
@@ -65,10 +67,11 @@ The position scale factor is fitted on unique timestamp matches. A factor below 
 
 ## How tracking works
 
-1. FFmpeg decodes both videos to grayscale. The tracker schedules same-time stereo pairs, all four camera combinations up to 15 frames apart, and all four combinations between keyframes sampled every tenth timestamp across the recording.
-2. RootSIFT extracts descriptors and builds a search index once per image. The matcher reuses those indexes across pairs and keeps reciprocal matches that pass a nearest-neighbor ratio test. Stereo calibration and OpenCV verify the matches, then observations of the same image point form tracks.
+1. FFmpeg decodes both videos to grayscale in batches. The tracker keeps descriptors and keypoint intensities and releases each batch of decoded frames. It schedules same-time stereo pairs, both cameras' temporal pairs at offsets of 1–6, 10 and 15 frames, cross-camera pairs at adjacent timestamps, and same-camera pairs across keyframes every 20 frames.
+2. The matcher keeps reciprocal matches that pass a nearest-neighbor ratio test. Metal computes each descriptor distance once for both search directions. The CPU path reuses a search index per image. Stereo calibration and OpenCV verify the matches, then observations of the same image point form tracks.
 3. The tracker triangulates an initial metric map from stereo. It registers each rig pose using OpenCV PnP with 3D landmarks seen by either camera. It adds landmarks as more cameras register.
-4. Global bundle adjustment jointly refines rig poses, landmarks, intrinsics, and the right camera's principal-point offset. It uses Huber loss per image measurement, weights RootSIFT observations by keypoint size, and refits after successive chi-square outlier checks. Calibrated gyro rotations can constrain the solve. The tracker fills remaining pose gaps and exports the reconstruction.
+   If initial registration fails, the tracker searches additional temporal pairs and reuses the existing matches.
+4. Global bundle adjustment jointly refines rig poses, landmarks, intrinsics, and the right camera's principal-point offset. Each fit uses Huber loss per image measurement, weights RootSIFT observations by keypoint size, and stops when an accepted step improves the objective by at most 0.01%. Two chi-square outlier checks each trigger a refit if they remove observations. Calibrated gyro rotations can constrain the solve. The tracker fills remaining pose gaps and exports the reconstruction.
 
 Run `cargo test --release --locked` for scoring and tracking tests, including synthetic stereo and gyro timing regressions. GitHub Actions runs the checks on Linux and macOS.
 

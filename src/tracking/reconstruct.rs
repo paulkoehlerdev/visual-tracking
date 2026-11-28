@@ -1,10 +1,7 @@
 //! Register a calibrated stereo rig through shared points in the match graph.
 use anyhow::{Result, ensure};
 use nalgebra::{Matrix3, Point3, Vector3};
-use opencv::{
-    core::{Mat, Point2f},
-    prelude::*,
-};
+use opencv::core::{Mat, Point2f};
 use rayon::prelude::*;
 
 use super::{Calibration, Landmark, Observation, Pose, bundle, vision};
@@ -12,12 +9,16 @@ use super::{Calibration, Landmark, Observation, Pose, bundle, vision};
 const POSE_ERROR: f64 = 6.0;
 const LANDMARK_ERROR: f64 = 5.0;
 
+pub(super) struct Reconstruction {
+    pub poses: Vec<Option<Pose>>,
+    pub landmarks: Vec<Landmark>,
+}
+
 pub(super) fn run(
     calibration: &Calibration,
-    images: &[Mat],
+    frame_count: usize,
     tracks: Vec<Vec<Observation>>,
-) -> Result<(Vec<Option<Pose>>, Vec<Landmark>)> {
-    let frame_count = images.len() / 2;
+) -> Result<Reconstruction> {
     let mut frames = vec![Vec::new(); frame_count];
     let mut stereo_count = vec![0; frame_count];
     for (id, track) in tracks.iter().enumerate() {
@@ -138,19 +139,14 @@ pub(super) fn run(
             }
             let first = observations[0];
             let side = usize::from(first.pixels[0].is_none());
-            let pixel = first.pixels[side].unwrap();
-            let image = &images[2 * first.frame + side];
-            let x = ((pixel.x + 0.5) * image.cols() as f32 / calibration.left.width as f32) as i32;
-            let y = ((pixel.y + 0.5) * image.rows() as f32 / calibration.left.height as f32) as i32;
-            let gray = image.at_2d::<u8>(y, x).copied().unwrap_or(128);
             Some(Landmark {
                 world,
-                gray,
+                gray: first.gray[side],
                 observations,
             })
         })
         .collect();
-    Ok((poses, landmarks))
+    Ok(Reconstruction { poses, landmarks })
 }
 
 fn strongest(counts: [usize; 2]) -> usize {

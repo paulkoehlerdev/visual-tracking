@@ -15,11 +15,12 @@ use super::{Calibration, Observation};
 pub(super) struct Match {
     pub pixels: [Point2f; 2],
     pub pixel_sigma: [f64; 2],
+    pub gray: [u8; 2],
     pub confidence: f32,
 }
 
-const NEARBY_FRAMES: usize = 15;
-const KEYFRAME_STRIDE: usize = 10;
+const NEARBY_OFFSETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 10, 15];
+const KEYFRAME_STRIDE: usize = 20;
 const MIN_PAIR_INLIERS: usize = 12;
 const MAX_TEMPORAL_MATCHES: usize = 256;
 const GEOMETRIC_ERROR: f64 = 2.5;
@@ -29,16 +30,43 @@ pub(super) fn image_pairs(frames: usize) -> Vec<[usize; 2]> {
     // Stereo matches lead the list so their observations anchor the image points.
     let mut pairs: Vec<_> = (0..frames).map(|i| [2 * i, 2 * i + 1]).collect();
     for start in 0..frames {
-        let local_end = (start + NEARBY_FRAMES + 1).min(frames);
-        let nearby = start + 1..local_end;
-        let next_keyframe = local_end.div_ceil(KEYFRAME_STRIDE) * KEYFRAME_STRIDE;
-        let distant = (next_keyframe..frames)
-            .step_by(KEYFRAME_STRIDE)
-            .take_while(|_| start.is_multiple_of(KEYFRAME_STRIDE));
-        for end in nearby.chain(distant) {
-            for left in 0..2 {
-                for right in 0..2 {
-                    pairs.push([2 * start + left, 2 * end + right]);
+        let nearby = NEARBY_OFFSETS
+            .into_iter()
+            .map(|offset| start + offset)
+            .take_while(|&end| end < frames);
+        let next_keyframe = if start.is_multiple_of(KEYFRAME_STRIDE) {
+            start + KEYFRAME_STRIDE
+        } else {
+            frames
+        };
+        for end in nearby.chain((next_keyframe..frames).step_by(KEYFRAME_STRIDE)) {
+            pairs.push([2 * start, 2 * end]);
+            if end == start + 1 {
+                pairs.push([2 * start, 2 * end + 1]);
+                pairs.push([2 * start + 1, 2 * end]);
+            }
+            pairs.push([2 * start + 1, 2 * end + 1]);
+        }
+    }
+    pairs
+}
+
+pub(super) fn recovery_pairs(frames: usize, matched: &[[usize; 2]]) -> Vec<[usize; 2]> {
+    const RECOVERY_KEYFRAME_STRIDE: usize = 10;
+    let matched: HashSet<_> = matched.iter().copied().collect();
+    let mut pairs = Vec::new();
+    for start in 0..frames {
+        let local_end = (start + 16).min(frames);
+        let distant = (local_end.div_ceil(RECOVERY_KEYFRAME_STRIDE) * RECOVERY_KEYFRAME_STRIDE
+            ..frames)
+            .step_by(RECOVERY_KEYFRAME_STRIDE)
+            .take_while(|_| start.is_multiple_of(RECOVERY_KEYFRAME_STRIDE));
+        for end in (start + 1..local_end).chain(distant) {
+            for a in 2 * start..2 * start + 2 {
+                for b in 2 * end..2 * end + 2 {
+                    if !matched.contains(&[a, b]) {
+                        pairs.push([a, b]);
+                    }
                 }
             }
         }
@@ -68,7 +96,7 @@ fn verify(
         let points: [Vector<Point2f>; 2] =
             std::array::from_fn(|i| matches.iter().map(|m| m.pixels[i]).collect());
         let mut mask = Mat::default();
-        let model = calib3d::find_fundamental_mat(
+        let model = match calib3d::find_fundamental_mat(
             &points[0],
             &points[1],
             calib3d::USAC_DEFAULT,
@@ -76,7 +104,19 @@ fn verify(
             0.995,
             500,
             &mut mask,
-        )?;
+        ) {
+            Ok(model) => model,
+            Err(error)
+                if error.code == opencv::core::StsAssert
+                    && error.message.contains("!model.empty()")
+                    && error.message.contains("setModelParameters") =>
+            {
+                // Some OpenCV 4 versions assert when USAC fails to fit a model.
+                mask = Mat::default();
+                Mat::default()
+            }
+            Err(error) => return Err(error.into()),
+        };
         // A homography also covers planar scenes and near-pure rotation.
         if model.empty()
             || mask.data_bytes()?.iter().filter(|&&m| m != 0).count() < MIN_PAIR_INLIERS
@@ -125,6 +165,7 @@ struct ImagePoint {
     image: usize,
     pixel: Point2f,
     pixel_sigma: f64,
+    gray: u8,
 }
 
 struct Edge {
@@ -163,8 +204,18 @@ impl Graph {
             matches.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
             for matched in matches {
                 let points = [
-                    self.point(a, matched.pixels[0], matched.pixel_sigma[0]),
-                    self.point(b, matched.pixels[1], matched.pixel_sigma[1]),
+                    self.point(
+                        a,
+                        matched.pixels[0],
+                        matched.pixel_sigma[0],
+                        matched.gray[0],
+                    ),
+                    self.point(
+                        b,
+                        matched.pixels[1],
+                        matched.pixel_sigma[1],
+                        matched.gray[1],
+                    ),
                 ];
                 let rank = f32::from(a / 2 == b / 2) + matched.confidence;
                 self.edges.push(Edge { points, rank });
@@ -173,7 +224,7 @@ impl Graph {
         Ok(())
     }
 
-    fn point(&mut self, image: usize, pixel: Point2f, pixel_sigma: f64) -> usize {
+    fn point(&mut self, image: usize, pixel: Point2f, pixel_sigma: f64, gray: u8) -> usize {
         let grid = &mut self.grids[image];
         let x = (pixel.x / MERGE_RADIUS).floor() as i32;
         let y = (pixel.y / MERGE_RADIUS).floor() as i32;
@@ -199,17 +250,17 @@ impl Graph {
             image,
             pixel,
             pixel_sigma,
+            gray,
         });
         grid.entry((x, y)).or_default().push(id);
         id
     }
 
-    pub fn tracks(mut self) -> Vec<Vec<Observation>> {
-        drop(self.grids);
+    pub fn tracks(&mut self) -> Vec<Vec<Observation>> {
         self.edges
             .sort_unstable_by(|a, b| b.rank.total_cmp(&a.rank));
         let mut components = Components::new(&self.points);
-        for edge in self.edges {
+        for edge in &self.edges {
             components.join(edge.points);
         }
         let mut groups: Vec<_> = (0..self.points.len()).map(|_| Vec::new()).collect();
@@ -227,14 +278,17 @@ impl Graph {
                 for group in points.chunk_by(|a, b| a.image / 2 == b.image / 2) {
                     let mut pixels = [None; 2];
                     let mut pixel_sigma = [1.0; 2];
+                    let mut gray = [128; 2];
                     for p in group {
                         pixels[p.image % 2] = Some(p.pixel);
                         pixel_sigma[p.image % 2] = p.pixel_sigma;
+                        gray[p.image % 2] = p.gray;
                     }
                     observations.push(Observation {
                         frame: group[0].image / 2,
                         pixels,
                         pixel_sigma,
+                        gray,
                     });
                 }
                 (observations.len() >= 2).then_some(observations)
@@ -305,22 +359,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schedules_stereo_and_all_temporal_camera_combinations_once() {
+    fn schedules_stereo_neighbor_and_keyframe_pairs_once() {
         let pairs = image_pairs(31);
         let unique: HashSet<_> = pairs.iter().copied().collect();
         assert_eq!(unique.len(), pairs.len());
         for (i, pair) in pairs.iter().take(31).enumerate() {
             assert_eq!(*pair, [2 * i, 2 * i + 1]);
         }
-        assert_eq!(image_pairs(601).len(), 43_261);
-        for [a, b] in [[0, 15], [0, 20], [3, 4]] {
+        assert_eq!(image_pairs(601).len(), 12_255);
+        for [a, b] in [[0, 1], [3, 4]] {
             for l in 0..2 {
                 for r in 0..2 {
                     assert!(unique.contains(&[2 * a + l, 2 * b + r]));
                 }
             }
         }
-        assert!(!unique.contains(&[0, 32]));
+        for [a, b] in [[0, 6], [0, 15], [0, 20]] {
+            assert!(unique.contains(&[2 * a, 2 * b]));
+            assert!(unique.contains(&[2 * a + 1, 2 * b + 1]));
+            assert!(!unique.contains(&[2 * a, 2 * b + 1]));
+        }
+        assert!(!unique.contains(&[0, 16]));
         assert!(!unique.contains(&[2, 60]));
+
+        let recovery = recovery_pairs(31, &pairs);
+        let dense: HashSet<_> = recovery.iter().chain(&pairs).copied().collect();
+        assert_eq!(dense.len(), pairs.len() + recovery.len());
+        assert!(dense.contains(&[0, 16]));
+        assert!(dense.contains(&[20, 61]));
     }
 }

@@ -4,13 +4,15 @@ mod gyro;
 mod matching;
 mod reconstruct;
 mod rootsift;
+#[cfg(target_os = "macos")]
+mod rootsift_metal;
 mod vision;
 
 use std::{
     fs,
     io::{BufWriter, Write},
     path::Path,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -26,12 +28,14 @@ use crate::{
 
 use dataset::Video;
 use gyro::{Gyro, SynchronizedGyro};
+use reconstruct::Reconstruction;
 
 #[derive(Clone, Copy)]
 struct Observation {
     frame: usize,
     pixels: [Option<Point2f>; 2],
     pixel_sigma: [f64; 2],
+    gray: [u8; 2],
 }
 
 struct Landmark {
@@ -45,16 +49,38 @@ pub struct Run {
     pub interpolated: usize,
     pub points: usize,
     pub image_pairs: usize,
+    pub matching_backend: &'static str,
     pub matching_s: f64,
     pub registration_s: f64,
     pub bundle_s: f64,
     pub disparity_offset_px: f64,
+    /// Residual radial coefficients in left, right camera order.
+    pub radial_k1: [f64; 2],
     pub stereo_capture_timestamps: bool,
     pub gyro_offset_ms: Option<f64>,
     pub gyro_constraints: usize,
 }
 
+struct Registration {
+    reconstruction: Reconstruction,
+    backend: &'static str,
+    image_pairs: usize,
+    duration: Duration,
+}
+
 pub fn run(recording: &Path, output: &Path) -> Result<Run> {
+    reconstruct_recording(recording, output, false)
+}
+
+pub fn run_with_radial_distortion(recording: &Path, output: &Path) -> Result<Run> {
+    reconstruct_recording(recording, output, true)
+}
+
+fn reconstruct_recording(
+    recording: &Path,
+    output: &Path,
+    refine_radial_distortion: bool,
+) -> Result<Run> {
     let calibration = Calibration::read(recording)?;
     let (times, stereo_capture_timestamps) = dataset::timestamps(recording)?;
     let gyro = Gyro::read(recording, &calibration)?;
@@ -66,29 +92,35 @@ pub fn run(recording: &Path, output: &Path) -> Result<Run> {
     core::set_num_threads(1)?;
     let start = Instant::now();
     let pairs = matching::image_pairs(times.len());
-    let images = load_images(videos, times.len())?;
     eprintln!(
         "Extracting RootSIFT descriptors from {} images",
-        images.len()
+        2 * times.len()
     );
-    let features = images
-        .par_iter()
-        .map(rootsift::Features::detect)
-        .collect::<Result<Vec<_>>>()?;
-    eprintln!("Matching {} image pairs with RootSIFT on CPU", pairs.len());
-    let tracks = build_tracks(&calibration, times.len(), &pairs, &features)?;
+    let mut features = load_features(videos, times.len())?;
+    let Registration {
+        reconstruction: Reconstruction {
+            mut poses,
+            mut landmarks,
+        },
+        backend: matching_backend,
+        image_pairs,
+        duration: registration,
+    } = register(&calibration, times.len(), &pairs, &mut features)?;
     drop(features);
 
-    let matched = Instant::now();
-    let (mut poses, mut landmarks) = reconstruct::run(&calibration, &images, tracks)?;
     let registered = Instant::now();
     let gyro = gyro.and_then(|gyro| gyro.fit(&times, &poses));
     let gyro_edges = gyro
         .as_ref()
         .map(|gyro| gyro.edges(&times, &poses))
         .unwrap_or_default();
-    let disparity_offset_px =
-        bundle::adjust(&calibration, &mut poses, &mut landmarks, &gyro_edges)?;
+    let bundle_calibration = bundle::adjust(
+        &calibration,
+        &mut poses,
+        &mut landmarks,
+        &gyro_edges,
+        refine_radial_distortion,
+    )?;
     let bundle_s = registered.elapsed().as_secs_f64();
     let sources = fill_poses(&times, &mut poses, gyro.as_ref());
     let interpolated = sources
@@ -101,56 +133,129 @@ pub fn run(recording: &Path, output: &Path) -> Result<Run> {
         frames: times.len(),
         interpolated,
         points: cloud.len(),
-        image_pairs: pairs.len(),
-        matching_s: (matched - start).as_secs_f64(),
-        registration_s: (registered - matched).as_secs_f64(),
+        image_pairs,
+        matching_backend,
+        matching_s: ((registered - start) - registration).as_secs_f64(),
+        registration_s: registration.as_secs_f64(),
         bundle_s,
-        disparity_offset_px,
+        disparity_offset_px: bundle_calibration.disparity_offset_px,
+        radial_k1: bundle_calibration.radial_k1,
         stereo_capture_timestamps,
         gyro_offset_ms: gyro.as_ref().map(|sync| sync.offset_ms),
         gyro_constraints: gyro_edges.len(),
     })
 }
 
-fn load_images(mut videos: [Video; 2], frames: usize) -> Result<Vec<Mat>> {
-    let mut images = Vec::with_capacity(2 * frames);
-    for index in 0..frames {
-        for (video, camera) in videos.iter_mut().zip(["left", "right"]) {
-            let image = video
-                .frame()?
-                .with_context(|| format!("{camera} video ended at frame {index}"))?;
-            images.push(image);
+fn load_features(mut videos: [Video; 2], frames: usize) -> Result<Vec<rootsift::Features>> {
+    const BATCH_FRAMES: usize = 16;
+    let mut features = Vec::with_capacity(2 * frames);
+    let mut images = Vec::<Mat>::with_capacity(2 * BATCH_FRAMES);
+    for start in (0..frames).step_by(BATCH_FRAMES) {
+        for index in start..(start + BATCH_FRAMES).min(frames) {
+            for (video, camera) in videos.iter_mut().zip(["left", "right"]) {
+                let image = video
+                    .frame()?
+                    .with_context(|| format!("{camera} video ended at frame {index}"))?;
+                images.push(image);
+            }
         }
+        features.extend(
+            images
+                .par_iter()
+                .map(rootsift::Features::detect)
+                .collect::<Result<Vec<_>>>()?,
+        );
+        images.clear();
     }
     ensure!(
         videos[0].frame()?.is_none() && videos[1].frame()?.is_none(),
         "video has more frames than timestamps.csv"
     );
-    Ok(images)
+    Ok(features)
 }
 
-fn build_tracks(
+fn register(
     calibration: &Calibration,
     frames: usize,
     pairs: &[[usize; 2]],
-    features: &[rootsift::Features],
-) -> Result<Vec<Vec<Observation>>> {
-    let mut graph = matching::Graph::new(frames);
-    let mut completed = 0;
-    let mut next_report = 64;
-    for batch in pairs.chunks(64) {
-        let matches = batch
+    features: &mut [rootsift::Features],
+) -> Result<Registration> {
+    #[cfg(target_os = "macos")]
+    match rootsift_metal::Matcher::new(features).and_then(|mut matcher| {
+        match_and_register(
+            calibration,
+            frames,
+            pairs,
+            rootsift_metal::BATCH_SIZE,
+            "Metal",
+            |batch| matcher.match_pairs(batch, features),
+        )
+    }) {
+        Ok(registration) => return Ok(registration),
+        Err(error) => eprintln!("Metal RootSIFT registration failed ({error:#}). Using CPU."),
+    }
+
+    features
+        .par_iter_mut()
+        .try_for_each(rootsift::Features::build_index)?;
+    match_and_register(calibration, frames, pairs, 512, "CPU", |batch| {
+        batch
             .par_iter()
             .map(|&[a, b]| features[a].match_to(&features[b]))
-            .collect::<Result<Vec<_>>>()?;
-        graph.add_pairs(calibration, batch, matches)?;
-        completed += batch.len();
-        if completed >= next_report {
-            eprintln!("Matched {completed}/{} image pairs", pairs.len());
-            next_report += 1024;
+            .collect()
+    })
+}
+
+fn match_and_register(
+    calibration: &Calibration,
+    frames: usize,
+    pairs: &[[usize; 2]],
+    batch_size: usize,
+    backend: &'static str,
+    mut match_pairs: impl FnMut(&[[usize; 2]]) -> Result<Vec<Vec<matching::Match>>>,
+) -> Result<Registration> {
+    let mut graph = matching::Graph::new(frames);
+    let mut append_pairs = |graph: &mut matching::Graph, pairs: &[[usize; 2]]| -> Result<()> {
+        eprintln!(
+            "Matching {} image pairs with RootSIFT on {backend}",
+            pairs.len()
+        );
+        let mut completed = 0;
+        let mut next_report = 64;
+        for batch in pairs.chunks(batch_size) {
+            graph.add_pairs(calibration, batch, match_pairs(batch)?)?;
+            completed += batch.len();
+            if completed >= next_report {
+                eprintln!("Matched {completed}/{} image pairs", pairs.len());
+                next_report += 1024;
+            }
+        }
+        Ok(())
+    };
+    append_pairs(&mut graph, pairs)?;
+    let mut image_pairs = pairs.len();
+    let tracks = graph.tracks();
+    let start = Instant::now();
+    let mut reconstruction = reconstruct::run(calibration, frames, tracks);
+    let mut duration = start.elapsed();
+    if reconstruction.is_err() {
+        let extra_pairs = matching::recovery_pairs(frames, pairs);
+        if !extra_pairs.is_empty() {
+            eprintln!("Initial registration failed. Trying more temporal pairs.");
+            append_pairs(&mut graph, &extra_pairs)?;
+            image_pairs += extra_pairs.len();
+            let tracks = graph.tracks();
+            let start = Instant::now();
+            reconstruction = reconstruct::run(calibration, frames, tracks);
+            duration += start.elapsed();
         }
     }
-    Ok(graph.tracks())
+    Ok(Registration {
+        reconstruction: reconstruction?,
+        backend,
+        image_pairs,
+        duration,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
