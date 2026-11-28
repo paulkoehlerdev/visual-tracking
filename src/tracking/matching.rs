@@ -139,22 +139,24 @@ fn verify(
             return Ok(Vec::new());
         }
 
-        if matches.len() > MAX_TEMPORAL_MATCHES {
+        let max_temporal = std::env::var("VT_MAX_TM").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_TEMPORAL_MATCHES);
+        if matches.len() > max_temporal {
             matches.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
             // Keep matches spread across the image instead of selecting just one textured area.
-            let mut tiles = [[0_u8; 8]; 6];
+            let tile_cap = (max_temporal / 32).max(8);
+            let mut tiles = [[0_usize; 8]; 6];
             matches.retain(|m| {
                 let p = m.pixels[0];
                 let x = ((p.x / width * 8.0) as usize).min(7);
                 let y = ((p.y / height * 6.0) as usize).min(5);
                 let count = &mut tiles[y][x];
-                if *count == 8 {
+                if *count == tile_cap {
                     return false;
                 }
                 *count += 1;
                 true
             });
-            matches.truncate(MAX_TEMPORAL_MATCHES);
+            matches.truncate(max_temporal);
         }
     }
     Ok(matches)

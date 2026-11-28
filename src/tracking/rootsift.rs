@@ -26,7 +26,7 @@ impl Features {
     pub fn detect(image: &Mat) -> Result<Self> {
         // Set the feature limit separately for compatibility across OpenCV 4 versions.
         let mut sift = SIFT::create_def()?;
-        sift.set_n_features(MAX_FEATURES)?;
+        sift.set_n_features(std::env::var("VT_FEATURES").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_FEATURES))?;
         let mut points = Vector::<KeyPoint>::new();
         let mut descriptors = Mat::default();
         sift.detect_and_compute(image, &no_array(), &mut points, &mut descriptors, false)?;

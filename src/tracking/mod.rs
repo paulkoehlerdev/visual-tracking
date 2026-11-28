@@ -3,6 +3,7 @@ mod dataset;
 mod gyro;
 mod matching;
 mod reconstruct;
+mod refine;
 mod rootsift;
 #[cfg(target_os = "macos")]
 mod rootsift_metal;
@@ -18,6 +19,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use nalgebra::{Point3, Translation3, UnitQuaternion};
 use opencv::core::{self, Mat, Point2f};
+use opencv::prelude::{MatTraitConst, MatTraitConstManual};
 use rayon::prelude::*;
 
 opencv::opencv_branch_5! {
@@ -103,7 +105,8 @@ fn reconstruct_recording(
         "Extracting RootSIFT descriptors from {} images",
         2 * times.len()
     );
-    let mut features = load_features(videos, times.len())?;
+    let keep_images = std::env::var("VT_REFINE").is_ok();
+    let (mut features, images) = load_features(videos, times.len(), keep_images)?;
     let Registration {
         reconstruction: Reconstruction {
             mut poses,
@@ -116,6 +119,18 @@ fn reconstruct_recording(
     drop(features);
 
     let registered = Instant::now();
+    if let Some(images) = &images {
+        let sigma = std::env::var("VT_REFINE_SIGMA").ok().and_then(|v| v.parse().ok());
+        let stats = refine::refine(&calibration, images, &poses, &mut landmarks, sigma);
+        eprintln!(
+            "Refined {} observations (mean shift {:.3} px), kept {} SIFT positions, {:.2} s",
+            stats.refined,
+            stats.shift_sum / stats.refined.max(1) as f64,
+            stats.kept,
+            registered.elapsed().as_secs_f64()
+        );
+    }
+    drop(images);
     let gyro = gyro.and_then(|gyro| gyro.fit(&times, &poses));
     let gyro_edges = gyro
         .as_ref()
@@ -153,10 +168,15 @@ fn reconstruct_recording(
     })
 }
 
-fn load_features(mut videos: [Video; 2], frames: usize) -> Result<Vec<rootsift::Features>> {
+fn load_features(
+    mut videos: [Video; 2],
+    frames: usize,
+    keep_images: bool,
+) -> Result<(Vec<rootsift::Features>, Option<refine::Images>)> {
     const BATCH_FRAMES: usize = 16;
     let mut features = Vec::with_capacity(2 * frames);
     let mut images = Vec::<Mat>::with_capacity(2 * BATCH_FRAMES);
+    let mut kept = keep_images.then(|| refine::Images { width: 0, height: 0, planes: Vec::with_capacity(2 * frames) });
     for start in (0..frames).step_by(BATCH_FRAMES) {
         for index in start..(start + BATCH_FRAMES).min(frames) {
             for (video, camera) in videos.iter_mut().zip(["left", "right"]) {
@@ -172,13 +192,20 @@ fn load_features(mut videos: [Video; 2], frames: usize) -> Result<Vec<rootsift::
                 .map(rootsift::Features::detect)
                 .collect::<Result<Vec<_>>>()?,
         );
+        if let Some(kept) = &mut kept {
+            for image in &images {
+                kept.width = image.cols() as usize;
+                kept.height = image.rows() as usize;
+                kept.planes.push(image.data_bytes()?.to_vec());
+            }
+        }
         images.clear();
     }
     ensure!(
         videos[0].frame()?.is_none() && videos[1].frame()?.is_none(),
         "video has more frames than timestamps.csv"
     );
-    Ok(features)
+    Ok((features, kept))
 }
 
 fn register(
@@ -241,6 +268,11 @@ fn match_and_register(
     };
     append_pairs(&mut graph, pairs)?;
     let mut image_pairs = pairs.len();
+    if std::env::var("VT_DENSE").is_ok() {
+        let extra = matching::recovery_pairs(frames, pairs);
+        append_pairs(&mut graph, &extra)?;
+        image_pairs += extra.len();
+    }
     let tracks = graph.tracks();
     let start = Instant::now();
     let mut reconstruction = reconstruct::run(calibration, frames, tracks);

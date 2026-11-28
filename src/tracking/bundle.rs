@@ -33,12 +33,26 @@ const MAX_BUNDLE_ITERATIONS: usize = 80;
 // The 99.9% and 99% chi-square quantiles for a two-coordinate image measurement.
 const OUTLIER_THRESHOLDS: [f64; 2] = [13.8155, 9.2103];
 const GYRO_WEIGHT: f64 = 825.0;
+// Up to this many movable poses, solve the reduced camera system as a dense matrix.
+const DENSE_POSE_LIMIT: usize = 1000;
 const GYRO_REFERENCE_MS: f64 = 1000.0 / 30.0;
 const STEREO_OFFSET_UNIT_PX: f64 = 0.75;
 const RADIAL_K1_UNIT: f64 = 0.001;
 // Shared focal lengths and centers, right camera x/y offsets, left and right k1.
 // Give the horizontal offset a weaker prior so the images can resolve a subpixel bias.
-const CALIBRATION_PRIORS: [f64; 8] = [30.0, 30.0, 30.0, 30.0, 2.0, 30.0, 30.0, 30.0];
+const CALIBRATION_PRIORS_DEFAULT: [f64; 8] = [30.0, 30.0, 30.0, 30.0, 2.0, 30.0, 30.0, 30.0];
+fn calibration_priors() -> [f64; 8] {
+    static PRIORS: std::sync::OnceLock<[f64; 8]> = std::sync::OnceLock::new();
+    *PRIORS.get_or_init(|| {
+        let mut priors = CALIBRATION_PRIORS_DEFAULT;
+        if let Ok(v) = std::env::var("VT_PRIORS") {
+            for (p, x) in priors.iter_mut().zip(v.split(',')) {
+                if let Ok(x) = x.parse() { *p = x; }
+            }
+        }
+        priors
+    })
+}
 
 #[derive(Default)]
 pub(super) struct BundleCalibration {
@@ -318,14 +332,18 @@ fn fit(
         refine_radial_distortion,
     };
     let mut needs_fit = true;
-    for threshold in OUTLIER_THRESHOLDS {
+    let mut thresholds = OUTLIER_THRESHOLDS.to_vec();
+    if let Some(extra) = std::env::var("VT_OUT3").ok().and_then(|v| v.parse().ok()) {
+        thresholds.push(extra);
+    }
+    for threshold in thresholds {
         if needs_fit {
             needs_fit = geometry
                 .optimize(
                     calibration,
                     &movable,
                     &mut estimate,
-                    MAX_OUTLIER_PASS_ITERATIONS,
+                    if std::env::var("VT_BA_TIGHT").is_ok() { 60 } else { MAX_OUTLIER_PASS_ITERATIONS },
                 )?
                 .is_some();
         }
@@ -336,13 +354,39 @@ fn fit(
             needs_fit = true;
         }
     }
+    if std::env::var("VT_BA_FINAL_ALL").is_ok() {
+        geometry.observations = landmarks.iter().map(|l| l.observations.clone()).collect();
+        needs_fit = true;
+    }
     if needs_fit
         && let Some(change) =
-            geometry.optimize(calibration, &movable, &mut estimate, MAX_BUNDLE_ITERATIONS)?
+            geometry.optimize(calibration, &movable, &mut estimate, if std::env::var("VT_BA_TIGHT").is_ok() { 200 } else { MAX_BUNDLE_ITERATIONS })?
     {
         eprintln!(
             "Bundle reached {MAX_BUNDLE_ITERATIONS} iterations with relative cost decrease {change:.2e}"
         );
+    }
+    if std::env::var("VT_BA_STATS").is_ok() {
+        let projection = Projection::new(calibration, estimate.correction, refine_radial_distortion);
+        let mut sums = [[0.0f64; 2]; 2];
+        let mut buckets = [[0usize; 4]; 2];
+        for (landmark, &point) in landmarks.iter().zip(&estimate.points) {
+            for observation in &landmark.observations {
+                let local = estimate.camera_from_world[observation.frame].unwrap() * point;
+                if local.z < 0.01 { continue; }
+                let (error, _, _) = projection.reprojection::<false>(local, observation);
+                for side in 0..2 {
+                    if observation.pixels[side].is_none() { continue; }
+                    let e2 = error.fixed_rows::<2>(2 * side).norm_squared();
+                    sums[side][0] += e2; sums[side][1] += 1.0;
+                    let b = if e2.sqrt() < 0.25 { 0 } else if e2.sqrt() < 0.5 { 1 } else if e2.sqrt() < 1.0 { 2 } else { 3 };
+                    buckets[side][b] += 1;
+                }
+            }
+        }
+        for side in 0..2 {
+            eprintln!("BA residual side {side}: rms {:.3} px over {} obs, <0.25/<0.5/<1/>=1: {:?}", (sums[side][0] / sums[side][1]).sqrt(), sums[side][1], buckets[side]);
+        }
     }
     Ok(Some(estimate))
 }
@@ -354,7 +398,7 @@ fn sample_observations(landmarks: &[Landmark]) -> Vec<Vec<Observation>> {
         .enumerate()
         .map(|(id, landmark)| {
             let last = landmark.observations.len().saturating_sub(1);
-            let stride = last.div_ceil(24).max(1);
+            let stride = std::env::var("VT_BA_CAP").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1, |cap| last.div_ceil(cap).max(1));
             landmark
                 .observations
                 .iter()
@@ -538,7 +582,7 @@ impl Geometry<'_> {
                 if trial_cost < cost {
                     relative_decrease = (cost - trial_cost) / cost.max(1e-12);
                     *estimate = trial;
-                    if relative_decrease <= BUNDLE_FTOL {
+                    if relative_decrease <= if std::env::var("VT_BA_TIGHT").is_ok() { 1e-10 } else { BUNDLE_FTOL } {
                         return Ok(None);
                     }
                     projection = trial_projection;
@@ -596,7 +640,7 @@ impl Geometry<'_> {
         let prior: f64 = estimate
             .correction
             .iter()
-            .zip(CALIBRATION_PRIORS)
+            .zip(calibration_priors())
             .map(|(value, weight)| 0.5 * weight * value.powi(2))
             .sum();
         visual + gyro + prior
@@ -664,6 +708,13 @@ impl Geometry<'_> {
         damping: f64,
         factorization: &mut BundleFactorization,
     ) -> Result<Option<BundleStep>> {
+        // Recordings of a few hundred frames give a small, nearly full reduced camera system.
+        // Assembling it densely in parallel avoids hashing every camera pair of long tracks.
+        let dense = self.pose_count <= DENSE_POSE_LIMIT
+            && normals
+                .iter()
+                .all(|normal| normal.cameras.windows(2).all(|pair| pair[0].id < pair[1].id));
+        let mut eliminated_by_landmark = Vec::with_capacity(if dense { normals.len() } else { 0 });
         let mut diagonal = vec![PoseMatrix::zeros(); self.pose_count];
         let mut rhs = vec![PoseVector::zeros(); self.pose_count];
         let mut blocks: HashMap<(usize, usize), PoseMatrix> = HashMap::new();
@@ -692,6 +743,7 @@ impl Geometry<'_> {
             calibration_diagonal +=
                 calibration.hessian - calibration_eliminated * calibration.point_cross.transpose();
             calibration_rhs += calibration.point_cross * point_rhs - calibration.gradient;
+            let mut eliminated_cameras = Vec::with_capacity(if dense { normal.cameras.len() } else { 0 });
             for (i, camera) in normal.cameras.iter().enumerate() {
                 let id = camera.id;
                 let cross = camera.normal.point_cross;
@@ -701,6 +753,10 @@ impl Geometry<'_> {
                 rhs[id] += cross * point_rhs - camera.normal.gradient;
                 calibration_blocks[id] +=
                     camera.calibration_cross - calibration_eliminated * cross.transpose();
+                if dense {
+                    eliminated_cameras.push(eliminated);
+                    continue;
+                }
                 for other in &normal.cameras[..i] {
                     *blocks
                         .entry((id, other.id))
@@ -708,8 +764,11 @@ impl Geometry<'_> {
                         eliminated * other.normal.point_cross.transpose();
                 }
             }
+            if dense {
+                eliminated_by_landmark.push(eliminated_cameras);
+            }
         }
-        for (i, weight) in CALIBRATION_PRIORS.into_iter().enumerate() {
+        for (i, weight) in calibration_priors().into_iter().enumerate() {
             calibration_diagonal[(i, i)] +=
                 weight + damping * (calibration_before_elimination[i] + weight).max(1.0);
             calibration_rhs[i] -= weight * correction[i];
@@ -727,63 +786,74 @@ impl Geometry<'_> {
             }
         }
 
-        let mut triplets = Vec::with_capacity(self.pose_count * (21 + 48) + blocks.len() * 36 + 36);
-        for (i, block) in diagonal.iter().enumerate() {
-            for column in 0..6 {
-                for row in column..6 {
-                    triplets.push(Triplet::new(
-                        6 * i + row,
-                        6 * i + column,
-                        block[(row, column)],
-                    ));
-                }
-            }
-        }
-        for ((i, j), block) in blocks {
-            for column in 0..6 {
-                for row in 0..6 {
-                    triplets.push(Triplet::new(
-                        6 * i + row,
-                        6 * j + column,
-                        block[(row, column)],
-                    ));
-                }
-            }
-        }
         let calibration_offset = self.pose_count * 6;
-        for column in 0..8 {
-            for row in column..8 {
-                triplets.push(Triplet::new(
-                    calibration_offset + row,
-                    calibration_offset + column,
-                    calibration_diagonal[(row, column)],
-                ));
-            }
-        }
-        for (id, block) in calibration_blocks.iter().enumerate() {
-            for column in 0..6 {
-                for row in 0..8 {
-                    triplets.push(Triplet::new(
-                        calibration_offset + row,
-                        6 * id + column,
-                        block[(row, column)],
-                    ));
-                }
-            }
-        }
         let size = calibration_offset + 8;
-        let matrix = SparseColMat::<usize, f64>::try_new_from_triplets(size, size, &triplets)
-            .context("assembling the sparse bundle system")?;
-        let Some(cholesky) = factorization.factor(&matrix) else {
-            return Ok(None);
-        };
-        let step = cholesky.solve(Col::from_fn(size, |row| {
+        let rhs = Col::from_fn(size, |row| {
             if row < calibration_offset {
                 rhs[row / 6][row % 6]
             } else {
                 calibration_rhs[row - calibration_offset]
             }
-        }));
+        });
+        let step = if dense {
+            let mut matrix = vec![0.0; size * size];
+            add_landmark_blocks(&mut matrix, size, calibration_offset, normals, &eliminated_by_landmark);
+            let mut add = |row: usize, column: usize, value: f64| {
+                // Only the lower triangle is read by the factorization.
+                let (row, column) = if row >= column { (row, column) } else { (column, row) };
+                matrix[column * size + row] += value;
+            };
+            for (i, block) in diagonal.iter().enumerate() {
+                for column in 0..6 {
+                    for row in column..6 {
+                        add(6 * i + row, 6 * i + column, block[(row, column)]);
+                    }
+                }
+            }
+            for (&(i, j), block) in &blocks {
+                for column in 0..6 {
+                    for row in 0..6 {
+                        add(6 * i + row, 6 * j + column, block[(row, column)]);
+                    }
+                }
+            }
+            for column in 0..8 {
+                for row in column..8 {
+                    add(
+                        calibration_offset + row,
+                        calibration_offset + column,
+                        calibration_diagonal[(row, column)],
+                    );
+                }
+            }
+            for (id, block) in calibration_blocks.iter().enumerate() {
+                for column in 0..6 {
+                    for row in 0..8 {
+                        add(calibration_offset + row, 6 * id + column, block[(row, column)]);
+                    }
+                }
+            }
+            let Ok(cholesky) = faer::MatRef::from_column_major_slice(&matrix, size, size).llt(Side::Lower)
+            else {
+                return Ok(None);
+            };
+            cholesky.solve(rhs)
+        } else {
+            self.sparse_solve(
+                size,
+                calibration_offset,
+                &diagonal,
+                blocks,
+                &calibration_diagonal,
+                &calibration_blocks,
+                factorization,
+                rhs,
+            )?
+            .map_or_else(|| Col::zeros(0), |step| step)
+        };
+        if step.nrows() != size {
+            return Ok(None);
+        }
         let correction = CalibrationVector::from_fn(|row, _| step[calibration_offset + row]);
         let pose_steps: Vec<_> = (0..self.pose_count)
             .map(|i| PoseVector::from_fn(|row, _| step[6 * i + row]))
@@ -807,6 +877,69 @@ impl Geometry<'_> {
             points: point_steps,
             correction,
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_solve(
+        &self,
+        size: usize,
+        calibration_offset: usize,
+        diagonal: &[PoseMatrix],
+        blocks: HashMap<(usize, usize), PoseMatrix>,
+        calibration_diagonal: &CalibrationMatrix,
+        calibration_blocks: &[CalibrationPoseCross],
+        factorization: &mut BundleFactorization,
+        rhs: Col<f64>,
+    ) -> Result<Option<Col<f64>>> {
+        let mut triplets = Vec::with_capacity(self.pose_count * (21 + 48) + blocks.len() * 36 + 36);
+        for (i, block) in diagonal.iter().enumerate() {
+            for column in 0..6 {
+                for row in column..6 {
+                    triplets.push(Triplet::new(
+                        6 * i + row,
+                        6 * i + column,
+                        block[(row, column)],
+                    ));
+                }
+            }
+        }
+        for ((i, j), block) in blocks {
+            for column in 0..6 {
+                for row in 0..6 {
+                    triplets.push(Triplet::new(
+                        6 * i + row,
+                        6 * j + column,
+                        block[(row, column)],
+                    ));
+                }
+            }
+        }
+        for column in 0..8 {
+            for row in column..8 {
+                triplets.push(Triplet::new(
+                    calibration_offset + row,
+                    calibration_offset + column,
+                    calibration_diagonal[(row, column)],
+                ));
+            }
+        }
+        for (id, block) in calibration_blocks.iter().enumerate() {
+            for column in 0..6 {
+                for row in 0..8 {
+                    triplets.push(Triplet::new(
+                        calibration_offset + row,
+                        6 * id + column,
+                        block[(row, column)],
+                    ));
+                }
+            }
+        }
+        let matrix = SparseColMat::<usize, f64>::try_new_from_triplets(size, size, &triplets)
+            .context("assembling the sparse bundle system")?;
+        let Some(cholesky) = factorization.factor(&matrix) else {
+            return Ok(None);
+        };
+        Ok(Some(cholesky.solve(rhs)))
     }
 
     fn add_gyro(
@@ -850,19 +983,64 @@ impl Geometry<'_> {
     }
 }
 
+/// Subtract every landmark's camera-pair coupling from the dense reduced system.
+/// Column bands own disjoint storage, so they are filled in parallel without locks.
+fn add_landmark_blocks(
+    matrix: &mut [f64],
+    size: usize,
+    calibration_offset: usize,
+    normals: &[PointNormal],
+    eliminated_by_landmark: &[Vec<SMatrix<f64, 6, 3>>],
+) {
+    const BAND_POSES: usize = 4;
+    matrix[..calibration_offset * size]
+        .par_chunks_mut(6 * BAND_POSES * size)
+        .enumerate()
+        .for_each(|(band, columns)| {
+            let first = band * BAND_POSES;
+            let end = first + columns.len() / (6 * size);
+            for (normal, eliminated) in normals.iter().zip(eliminated_by_landmark) {
+                let cameras = &normal.cameras;
+                let start = cameras.partition_point(|camera| camera.id < first);
+                let stop = cameras.partition_point(|camera| camera.id < end);
+                for j in start..stop {
+                    let cross = cameras[j].normal.point_cross.transpose();
+                    let column = 6 * (cameras[j].id - first);
+                    for i in j + 1..cameras.len() {
+                        let block = eliminated[i] * cross;
+                        let row = 6 * cameras[i].id;
+                        for c in 0..6 {
+                            let target = &mut columns[(column + c) * size + row..][..6];
+                            for (r, value) in target.iter_mut().enumerate() {
+                                *value -= block[(r, c)];
+                            }
+                        }
+                    }
+                }
+            }
+        });
+}
+
+fn huber_delta() -> f64 {
+    static DELTA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *DELTA.get_or_init(|| std::env::var("VT_HUBER").ok().and_then(|v| v.parse().ok()).unwrap_or(HUBER_DELTA))
+}
+
 fn huber_cost(squared: f64) -> f64 {
-    if squared <= HUBER_DELTA * HUBER_DELTA {
+    let delta = huber_delta();
+    if squared <= delta * delta {
         0.5 * squared
     } else {
-        HUBER_DELTA * (squared.sqrt() - 0.5 * HUBER_DELTA)
+        delta * (squared.sqrt() - 0.5 * delta)
     }
 }
 
 fn huber_weight(squared: f64) -> f64 {
-    if squared <= HUBER_DELTA * HUBER_DELTA {
+    let delta = huber_delta();
+    if squared <= delta * delta {
         1.0
     } else {
-        (HUBER_DELTA / squared.sqrt()).sqrt()
+        (delta / squared.sqrt()).sqrt()
     }
 }
 
@@ -880,7 +1058,7 @@ fn gyro_error(
 ) -> Option<(UnitQuaternion<f64>, Vector3<f64>, f64)> {
     let relative = poses[edge.second]?.rotation * poses[edge.first]?.rotation.inverse();
     // Integrated white rate noise grows with the square root of the elapsed time.
-    let scale = GYRO_WEIGHT * (GYRO_REFERENCE_MS / edge.duration_ms).sqrt();
+    let scale = std::env::var("VT_GYRO_W").ok().and_then(|v| v.parse().ok()).unwrap_or(GYRO_WEIGHT) * (GYRO_REFERENCE_MS / edge.duration_ms).sqrt();
     Some((
         relative,
         (relative * edge.turn).scaled_axis() * scale,
