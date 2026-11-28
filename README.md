@@ -1,35 +1,50 @@
-# hackaTUM 2027 Rohde & Schwarz Challenge
+# Stereo trajectory tracking
 
-## Jupyter notebooks
+Two Rust commands for the Rohde & Schwarz hackaTUM challenge. `track` estimates the left camera's motion and builds a sparse 3D point cloud. `score` compares a pair of trajectories.
 
-From the project directory, start JupyterLab with uv.
+## Build and run
 
-```sh
-uv run jupyter lab
-```
-
-Choose the **Python 3 (ipykernel)** kernel to run cells in the project's `.venv`.
-
-## SIFT matching
-
-The matching cell in `scripts/feature_extraction.ipynb` checks both cameras up to 15 frames apart and compares every tenth left-camera frame for longer-range matches. It saves `data/features/seq01_sift_keyframe_matches.npz` for sequence 01.
-
-To match every pair in the saved SIFT archive for sequence 01, run
+Install stable Rust, FFmpeg, OpenCV 4 and Clang. Use Homebrew on macOS.
 
 ```sh
-uv run python -m scripts.sift_matching 1
+brew install ffmpeg opencv@4 llvm pkgconf
+export PKG_CONFIG_PATH="$(brew --prefix opencv@4)/lib/pkgconfig"
+export LIBCLANG_PATH="$(brew --prefix llvm)/lib"
 ```
 
-FLANN checks every unique image pair within the recording, including cross-camera pairs at different timestamps. Matching uses only the saved SIFT descriptors, with a mutual nearest-neighbor check and a 0.8 Lowe ratio in both directions. The number of pairs grows quadratically with the number of images.
-
-The command writes `data/features/seq01_sift_matches.npz`. Both archives store attempted pairs in `image_pairs`. Use `image_camera` and `image_frame_index` to look up each image ID. For pair `p`, slice `keypoint_indices` and `distances` from `pair_offsets[p]` to `pair_offsets[p + 1]`. Each keypoint index is local to its image, and each distance is the L2 distance between the matched descriptors. Pairs with zero matches have equal start and end offsets.
-
-## Task 1 evaluation
-
-The evaluation cells in `scripts/feature_extraction.ipynb` report mean position and orientation errors for any sequence with reference poses. To rank teams across seq11–seq20, supply a reference directory and one directory per team.
+Install the native dependencies with apt on Ubuntu.
 
 ```sh
-uv run python -m scripts.trajectory_evaluation /path/to/references /path/to/team-a /path/to/team-b
+sudo apt-get install ffmpeg libopencv-dev clang libclang-dev pkg-config
 ```
 
-Each directory uses paths such as `seq11/trajectory.txt`. The command prints each team's valid recording count, overall errors in meters and degrees, and score on a scale from 0 to 1. A ranking with any valid submissions requires at least one valid team result for each recording to supply the missing-recording penalties. The distributed dataset includes reference trajectories for seq01–seq10.
+Build and run on an extracted recording directory with `left.mp4`, `right.mp4`, `timestamps.csv`, `calibration.json` and, when available, `imu.csv`.
+
+```sh
+cargo build --release --locked
+target/release/track /path/to/dataset_extracted/seq01 data/results/seq01
+target/release/score /path/to/dataset_extracted/seq01/trajectory.txt data/results/seq01/trajectory.txt
+```
+
+- `trajectory.txt` has one row per camera timestamp, in the original order. Each row is `timestamp_ms tx ty tz qx qy qz qw`. Translation is in meters and the pose maps from the left camera into the first tracked camera's frame. The command reports how many poses it had to interpolate or hold.
+- `pointcloud.ply` contains the sparse stereo landmarks in the same coordinate frame, with grayscale vertex colors.
+- `--backend auto` uses Metal for batch stereo patch matching when available and uses CPU otherwise. Pass `--backend cpu` or `--backend metal` to select a backend explicitly.
+
+## Score two files
+
+```sh
+cargo run --release --locked --no-default-features --bin score -- reference.csv estimate.csv
+```
+
+CSV and whitespace-delimited challenge files use the same eight columns. A header is optional. The scorer matches each reference timestamp within 1 ms and fills gaps using the last matched pose, using the first match for leading gaps. It rigidly aligns positions and independently aligns orientations before reporting the mean errors and timestamp coverage. The standalone scorer only needs Rust.
+
+## How tracking works
+
+1. `dataset.rs` streams grayscale stereo pairs from FFmpeg and reads the calibration.
+2. `stereo.rs` searches for each corner along its epipolar row. `vision.rs` refines matches with Lucas–Kanade, follows them across frames, and estimates each pose with PnP.
+3. `keyframes.rs` links revisits using SIFT and subpixel patch checks. `bundle.rs` jointly refines the poses, landmarks and small corrections to the camera intrinsics using the stereo observations and calibrated gyro measurements.
+4. The tracker fills any remaining pose gaps and writes the trajectory and point cloud.
+
+Run `cargo test --release --locked` for the scoring tests and a tracker smoke test that generates a small stereo recording. GitHub Actions runs the checks on Linux and macOS.
+
+The benchmark report records runtime for all 20 trajectories and scoring errors for the ten labeled recordings. [Recording benchmarks](docs/benchmarks.md)

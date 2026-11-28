@@ -1,0 +1,29 @@
+[package]
+name = "visual-tracking"
+version = "0.1.0"
+edition = "2024"
+default-run = "track"
+
+[features]
+default = ["tracking"]
+tracking = ["dep:faer", "dep:metal", "dep:objc", "dep:opencv", "dep:rayon", "dep:serde", "dep:serde_json", "dep:tempfile"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+nalgebra = "0.34"
+faer = { version = "0.24", default-features = false, features = ["sparse-linalg", "std"], optional = true }
+opencv = { version = "0.102", default-features = false, features = ["clang-runtime", "calib3d", "imgproc", "video"], optional = true }
+rayon = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+tempfile = { version = "3", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+metal = { version = "0.33", optional = true }
+objc = { version = "0.2", optional = true }
+
+[[bin]]
+name = "track"
+required-features = ["tracking"]
