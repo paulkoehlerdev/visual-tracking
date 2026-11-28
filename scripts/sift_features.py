@@ -23,13 +23,16 @@ cv2.setNumThreads(os.cpu_count() or 1)
 type FeatureArchive = dict[
     str, NDArray[np.float32 | np.float64 | np.int32 | np.int64 | np.uint8]
 ]
-type FeatureArtifact = Literal["archive", "overlay"]
+type FeatureArtifact = Literal["archive", "matches", "keyframe_matches", "overlay", "pose_plot"]
 
 
 _FEATURES_DIR = Path(__file__).resolve().parents[1] / "data" / "features"
 _FEATURE_SUFFIXES: dict[FeatureArtifact, str] = {
     "archive": "_sift.npz",
+    "matches": "_sift_matches.npz",
+    "keyframe_matches": "_sift_keyframe_matches.npz",
     "overlay": "_sift_overlay.mp4",
+    "pose_plot": "_sift_poses.png",
 }
 
 
@@ -40,7 +43,8 @@ def feature_path(sequence_name: str, artifact: FeatureArtifact, *, relative: boo
 
 
 @contextmanager
-def _write_feature_output(sequence_name: str, artifact: FeatureArtifact) -> Generator[Path]:
+def write_feature_output(sequence_name: str, artifact: FeatureArtifact) -> Generator[Path]:
+    """Stage an output beside its destination and publish it after a successful write."""
     path = feature_path(sequence_name, artifact)
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".sift-", dir=path.parent) as directory:
@@ -113,7 +117,7 @@ def feature_summary(features: FeatureArchive) -> pd.DataFrame:
 
 def save_feature_archive(sequence_name: str, features: FeatureArchive) -> None:
     """Save the image measurements for a sequence."""
-    with _write_feature_output(sequence_name, "archive") as path:
+    with write_feature_output(sequence_name, "archive") as path:
         np.savez_compressed(path, allow_pickle=False, **features)
 
 
@@ -140,7 +144,7 @@ def write_feature_overlay(dataset: DatasetLoader) -> None:
     size = (int(sum(widths)), int(heights[0]))
     left_width = int(widths[0])
     fps = dataset.calibration.fps
-    with _write_feature_output(dataset.sequence_name, "overlay") as path:
+    with write_feature_output(dataset.sequence_name, "overlay") as path:
         writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"avc1"), fps, size)
         try:
             if not writer.isOpened():

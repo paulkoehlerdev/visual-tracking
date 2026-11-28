@@ -122,3 +122,10 @@ class StereoCalibration:
     def camera(self, side: CameraSide) -> CameraCalibration:
         """Return the intrinsics for the named camera."""
         return {"left": self.left, "right": self.right}[side]
+
+    @property
+    def midpoint_in_left(self) -> NDArray[np.float64]:
+        """Return the point halfway between the optical centers in left-camera coordinates."""
+        if self.left_from_right is None:
+            raise ValueError("The optical midpoint needs a calibrated stereo transform.")
+        return self.left_from_right[:3, 3] / 2
