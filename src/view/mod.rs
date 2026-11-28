@@ -45,10 +45,40 @@ struct Layers {
     reference: bool,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PlaybackSpeed {
+    Quarter,
+    Half,
+    #[default]
+    Normal,
+}
+
+impl PlaybackSpeed {
+    const ALL: [Self; 3] = [Self::Quarter, Self::Half, Self::Normal];
+
+    fn multiplier(self) -> f64 {
+        match self {
+            Self::Quarter => 0.25,
+            Self::Half => 0.5,
+            Self::Normal => 1.0,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Quarter => "1/4×",
+            Self::Half => "1/2×",
+            Self::Normal => "1×",
+        }
+    }
+}
+
+#[derive(Default)]
 struct Playback {
     seconds: f64,
     playing: bool,
     scrubbing: bool,
+    speed: PlaybackSpeed,
 }
 
 impl Playback {
@@ -63,6 +93,9 @@ impl Playback {
 
     fn update(&mut self, scene: &Scene, controls: &Timeline, mouse: Vec2, clicked: bool) {
         let duration = scene.duration();
+        if clicked && let Some(speed) = controls.speed_at(mouse) {
+            self.speed = speed;
+        }
         if is_key_pressed(KeyCode::Space) || (clicked && controls.play.contains(mouse)) {
             self.toggle(duration);
         }
@@ -83,10 +116,7 @@ impl Playback {
             self.playing = false;
             self.seconds = scene.frames[frame].seconds;
         }
-        if self.playing {
-            self.seconds = (self.seconds + f64::from(get_frame_time())).min(duration);
-            self.playing = self.seconds < duration;
-        }
+        self.advance(f64::from(get_frame_time()), duration);
         let track = controls.track;
         if duration > 0.0 && track.w > 1.0 && clicked && track.contains(mouse) {
             self.scrubbing = true;
@@ -96,6 +126,13 @@ impl Playback {
             let progress = ((mouse.x - track.x) / track.w).clamp(0.0, 1.0);
             self.seconds = f64::from(progress) * duration;
             self.scrubbing = is_mouse_button_down(MouseButton::Left);
+        }
+    }
+
+    fn advance(&mut self, elapsed: f64, duration: f64) {
+        if self.playing {
+            self.seconds = (self.seconds + elapsed * self.speed.multiplier()).min(duration);
+            self.playing = self.seconds < duration;
         }
     }
 }
@@ -215,11 +252,7 @@ async fn display(scene: Scene, recording: PathBuf) {
     let mut strokes = Strokes::new();
     let mut selection = None;
     let mut highlights = Vec::new();
-    let mut playback = Playback {
-        seconds: 0.0,
-        playing: false,
-        scrubbing: false,
-    };
+    let mut playback = Playback::default();
 
     let spacing = 10.0_f32.powf((scene.radius / 3.0).log10().floor());
     let grid_center = vec3(
@@ -333,5 +366,30 @@ async fn display(scene: Scene, recording: PathBuf) {
         layout.draw(&ty, &layers, mouse, resizing);
         layout.timeline.draw(&ty, &scene, &playback, mouse);
         next_frame().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_changes_keep_the_playback_position() {
+        let mut playback = Playback::default();
+        playback.toggle(5.0);
+        playback.advance(2.0, 5.0);
+        assert_eq!(playback.seconds, 2.0);
+
+        playback.speed = PlaybackSpeed::Quarter;
+        playback.advance(2.0, 5.0);
+        assert_eq!(playback.seconds, 2.5);
+
+        playback.speed = PlaybackSpeed::Half;
+        playback.advance(2.0, 5.0);
+        assert_eq!(playback.seconds, 3.5);
+
+        playback.advance(4.0, 5.0);
+        assert_eq!(playback.seconds, 5.0);
+        assert!(!playback.playing);
     }
 }

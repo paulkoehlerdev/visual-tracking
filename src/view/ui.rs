@@ -4,7 +4,7 @@ use macroquad::{
 };
 
 use super::{
-    Layers, Playback,
+    Layers, Playback, PlaybackSpeed,
     reference::{self, Reference, TimedError},
     scene::{PATH, Scene},
 };
@@ -39,8 +39,7 @@ const TOGGLES: [(f32, Action); 4] = [
 ];
 const FIT_WIDTHS: [f32; 2] = [76.0, 62.0];
 const VIDEO_HEADER_HEIGHT: f32 = 50.0;
-const DOCK_HEIGHT: f32 = 62.0;
-const SCORED_DOCK_HEIGHT: f32 = 76.0;
+const DOCK_HEIGHT: f32 = 76.0;
 const DIVIDER_WIDTH: f32 = 12.0;
 const MIN_FEED_WIDTH: f32 = 180.0;
 const MIN_VIEW_WIDTH: f32 = 280.0;
@@ -62,12 +61,7 @@ pub(super) struct Layout {
 impl Layout {
     pub fn new(size: Vec2, show_video: bool, sidebar_width: f32, has_reference: bool) -> Self {
         let width = (size.x - 2.0 * MARGIN).max(1.0);
-        let dock_height = if has_reference {
-            SCORED_DOCK_HEIGHT
-        } else {
-            DOCK_HEIGHT
-        };
-        let dock_y = (size.y - MARGIN - dock_height).max(2.0 * MARGIN + 1.0);
+        let dock_y = (size.y - MARGIN - DOCK_HEIGHT).max(2.0 * MARGIN + 1.0);
         let workspace = Rect::new(MARGIN, MARGIN, width, dock_y - 2.0 * MARGIN);
         let sidebar_limit = max_sidebar_width(workspace.w);
         let video_available = sidebar_limit >= MIN_FEED_WIDTH && workspace.h >= 190.0;
@@ -176,7 +170,7 @@ impl Layout {
             sidebar_limit,
             view,
             feeds,
-            timeline: Timeline::new(Rect::new(MARGIN, dock_y, width, dock_height), has_reference),
+            timeline: Timeline::new(Rect::new(MARGIN, dock_y, width, DOCK_HEIGHT), has_reference),
             divider,
             video_available,
             toggles,
@@ -434,6 +428,8 @@ pub(super) struct Timeline {
     pub previous: Rect,
     pub next: Rect,
     pub track: Rect,
+    speed_group: Rect,
+    speeds: [(Rect, PlaybackSpeed); 3],
     show_frame: bool,
     split_readouts: bool,
 }
@@ -450,7 +446,28 @@ impl Timeline {
         } else {
             (dock.center().y - 17.0, 34.0)
         };
-        let y = track_y + (track_height - 34.0) * 0.5;
+        let play_height = 30.0;
+        let speed_group_height = 26.0;
+        let row_gap = 8.0;
+        let play_y = dock.center().y - (play_height + row_gap + speed_group_height) * 0.5;
+        let speed_group = Rect::new(
+            left,
+            play_y + play_height + row_gap,
+            102.0,
+            speed_group_height,
+        );
+        let inset = 2.0;
+        let gap = 4.0;
+        let width = (speed_group.w - 2.0 * (inset + gap)) / 3.0;
+        let speeds = std::array::from_fn(|i| {
+            let rect = Rect::new(
+                speed_group.x + inset + i as f32 * (width + gap),
+                speed_group.y + inset,
+                width,
+                speed_group.h - 2.0 * inset,
+            );
+            (rect, PlaybackSpeed::ALL[i])
+        });
         let readout_width = if split_readouts {
             276.0
         } else if show_frame {
@@ -462,18 +479,26 @@ impl Timeline {
         let track_x = left + 118.0;
         Self {
             dock,
-            play: Rect::new(left + 32.0, y, 38.0, 34.0),
-            previous: Rect::new(left, y, 28.0, 34.0),
-            next: Rect::new(left + 74.0, y, 28.0, 34.0),
+            play: Rect::new(left + 32.0, play_y, 38.0, play_height),
+            previous: Rect::new(left, play_y, 28.0, play_height),
+            next: Rect::new(left + 74.0, play_y, 28.0, play_height),
             track: Rect::new(
                 track_x,
                 track_y,
                 (track_end - track_x).max(1.0),
                 track_height,
             ),
+            speed_group,
+            speeds,
             show_frame,
             split_readouts,
         }
+    }
+
+    pub fn speed_at(&self, mouse: Vec2) -> Option<PlaybackSpeed> {
+        self.speeds
+            .iter()
+            .find_map(|&(rect, speed)| rect.contains(mouse).then_some(speed))
     }
 
     pub fn draw(&self, ty: &Typography, scene: &Scene, playback: &Playback, mouse: Vec2) {
@@ -504,6 +529,25 @@ impl Timeline {
                 icon,
             );
         }
+        rounded(self.speed_group, 6.0, WINDOW);
+        for (rect, speed) in self.speeds {
+            let selected = speed == playback.speed;
+            if selected {
+                rounded(rect, 4.0, ACTIVE);
+            } else if rect.contains(mouse) {
+                rounded(rect, 4.0, HOVER);
+            }
+            let label = speed.label();
+            let midpoint = rect.center();
+            let color = if selected { PATH } else { MUTED };
+            ty.text(
+                label,
+                midpoint.x - ty.width(label, 11) * 0.5,
+                midpoint.y,
+                11,
+                color,
+            );
+        }
 
         let progress = if duration > 0.0 {
             (playback.seconds / duration) as f32
@@ -515,6 +559,7 @@ impl Timeline {
             if let Some(reference) = &scene.reference {
                 current_bar_color = self.draw_error_track(reference, duration, progress);
             } else {
+                let y = self.track.center().y;
                 let rail = Rect::new(self.track.x, y - 2.5, self.track.w, 5.0);
                 rounded(rail, 2.5, TRACK);
                 let elapsed = rail.w * progress;
@@ -824,12 +869,29 @@ mod tests {
             assert!(
                 no_reference.action(layout.toggles[3].0.center()) != Some(Action::ToggleReference)
             );
-            assert_eq!(no_reference.timeline.dock.h, DOCK_HEIGHT);
             assert_eq!(layout.toggles[3].0.w, REFERENCE_TOGGLE_WIDTH);
             assert!(
                 fit.iter()
                     .all(|(rect, _)| !rect.overlaps(&layout.toggles[3].0))
             );
+        }
+    }
+
+    #[test]
+    fn timeline_speed_buttons_have_equal_widths_and_clearance() {
+        for has_reference in [false, true] {
+            let layout = Layout::new(vec2(720.0, 540.0), true, 354.0, has_reference);
+            let timeline = layout.timeline;
+            assert!(timeline.speed_group.y - timeline.play.bottom() >= 8.0);
+            assert!(timeline.speed_group.bottom() < timeline.dock.bottom());
+            assert!(timeline.speed_group.right() < timeline.track.x);
+            for pair in timeline.speeds.windows(2) {
+                assert!(pair[0].0.right() < pair[1].0.x);
+            }
+            for (rect, speed) in timeline.speeds {
+                assert_eq!(rect.w, timeline.speeds[0].0.w);
+                assert!(timeline.speed_at(rect.center()) == Some(speed));
+            }
         }
     }
 
