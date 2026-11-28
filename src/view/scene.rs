@@ -11,8 +11,10 @@ use crate::{
 };
 
 use super::{
+    Layers,
     cloud::{self, Point},
     highlight::{self, Observation},
+    reference::{self, Reference},
 };
 
 pub(super) const PATH: Color = color_u8!(170, 190, 255, 255);
@@ -30,6 +32,7 @@ pub(super) struct Scene {
     pub frames: Vec<Frame>,
     pub points: Vec<Point>,
     pub observations: Option<Vec<Vec<Observation>>>,
+    pub reference: Option<Reference>,
     pub image_size: Vec2,
     pub name: String,
     pub view_basis: Mat3,
@@ -61,7 +64,7 @@ impl Scene {
         let start = samples[0].timestamp_ms;
         let view_basis = view_basis(&samples[0].pose);
         let frames: Vec<_> = samples
-            .into_iter()
+            .iter()
             .map(|sample| Frame {
                 seconds: (sample.timestamp_ms - start) / 1000.0,
                 left: Frustum::new(&sample.pose, &calibration.left, depth),
@@ -78,6 +81,13 @@ impl Scene {
                 && frame.right.is_finite()),
             "trajectory is outside the viewer's numeric range"
         );
+        let reference = match Reference::load(recording, &samples) {
+            Ok(reference) => reference,
+            Err(error) => {
+                eprintln!("Cannot load reference trajectory: {error:#}");
+                None
+            }
+        };
         let observations = observations.map(|rows| highlight::prepare(rows, &frames, points.len()));
         let (center, radius) = bounds(&frames, &points);
         let (rig_center, rig_radius) = bounds(&frames, &[]);
@@ -94,6 +104,7 @@ impl Scene {
             frames,
             points,
             observations,
+            reference,
             image_size,
             name,
             view_basis,
@@ -124,10 +135,17 @@ impl Scene {
         camera: &Camera3D,
         height: f32,
         current: usize,
-        cameras: bool,
+        layers: &Layers,
         strokes: &mut Strokes,
     ) {
         strokes.begin(camera, height);
+        if layers.reference
+            && let Some(reference) = &self.reference
+        {
+            for segment in reference.path.windows(2) {
+                strokes.line(segment[0], segment[1], reference::COLOR, 2.0);
+            }
+        }
         let elapsed = self.frames[..=current].windows(2);
         let remaining = self.frames[current..].windows(2);
         for (segments, color) in [(elapsed, PATH), (remaining, tint(PATH, 0.71))] {
@@ -135,7 +153,7 @@ impl Scene {
                 strokes.line(segment[0].left.origin, segment[1].left.origin, color, 2.5);
             }
         }
-        if cameras {
+        if layers.cameras {
             self.frames[current].draw(strokes);
         }
         strokes.flush();

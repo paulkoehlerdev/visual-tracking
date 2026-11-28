@@ -5,6 +5,7 @@ use macroquad::{
 
 use super::{
     Layers, Playback,
+    reference::{self, Reference, TimedError},
     scene::{PATH, Scene},
 };
 
@@ -19,6 +20,9 @@ const TRACK: Color = color_u8!(57, 61, 67, 255);
 const HOVER: Color = color_u8!(45, 48, 54, 255);
 const ACTIVE: Color = color_u8!(53, 57, 65, 255);
 const DISABLED: Color = color_u8!(112, 117, 125, 255);
+const ERROR_LOW: Color = color_u8!(97, 206, 163, 255);
+const ERROR_MID: Color = color_u8!(240, 193, 108, 255);
+const ERROR_HIGH: Color = color_u8!(249, 110, 120, 255);
 
 const MARGIN: f32 = 12.0;
 const PANEL_RADIUS: f32 = 8.0;
@@ -26,14 +30,17 @@ const OVERLAY_INSET: f32 = 12.0;
 const OVERLAY_PADDING: f32 = 4.0;
 const CONTROL_HEIGHT: f32 = 30.0;
 const CONTROL_GAP: f32 = 4.0;
-const TOGGLES: [(f32, Action); 3] = [
-    (88.0, Action::ToggleCloud),
-    (72.0, Action::ToggleCameras),
-    (54.0, Action::ToggleVideo),
+const REFERENCE_TOGGLE_WIDTH: f32 = 84.0;
+const TOGGLES: [(f32, Action); 4] = [
+    (78.0, Action::ToggleCloud),
+    (63.0, Action::ToggleCameras),
+    (44.0, Action::ToggleVideo),
+    (REFERENCE_TOGGLE_WIDTH, Action::ToggleReference),
 ];
 const FIT_WIDTHS: [f32; 2] = [76.0, 62.0];
 const VIDEO_HEADER_HEIGHT: f32 = 50.0;
 const DOCK_HEIGHT: f32 = 62.0;
+const SCORED_DOCK_HEIGHT: f32 = 76.0;
 const DIVIDER_WIDTH: f32 = 12.0;
 const MIN_FEED_WIDTH: f32 = 180.0;
 const MIN_VIEW_WIDTH: f32 = 280.0;
@@ -45,16 +52,22 @@ pub(super) struct Layout {
     pub timeline: Timeline,
     divider: Option<Rect>,
     video_available: bool,
-    toggles: [(Rect, Action); 3],
+    toggles: [(Rect, Action); 4],
     toggle_count: usize,
+    reference_wrapped: bool,
     fit: Option<[(Rect, Action); 2]>,
     grayscale: Option<(Rect, Action)>,
 }
 
 impl Layout {
-    pub fn new(size: Vec2, show_video: bool, sidebar_width: f32) -> Self {
+    pub fn new(size: Vec2, show_video: bool, sidebar_width: f32, has_reference: bool) -> Self {
         let width = (size.x - 2.0 * MARGIN).max(1.0);
-        let dock_y = (size.y - MARGIN - DOCK_HEIGHT).max(2.0 * MARGIN + 1.0);
+        let dock_height = if has_reference {
+            SCORED_DOCK_HEIGHT
+        } else {
+            DOCK_HEIGHT
+        };
+        let dock_y = (size.y - MARGIN - dock_height).max(2.0 * MARGIN + 1.0);
         let workspace = Rect::new(MARGIN, MARGIN, width, dock_y - 2.0 * MARGIN);
         let sidebar_limit = max_sidebar_width(workspace.w);
         let video_available = sidebar_limit >= MIN_FEED_WIDTH && workspace.h >= 190.0;
@@ -95,18 +108,36 @@ impl Layout {
         });
         let pane_width = divider.map_or(workspace.w, |rect| rect.x - workspace.x);
         let view = Rect::new(workspace.x, workspace.y, pane_width, workspace.h);
-        let toggle_width = TOGGLES.iter().map(|(width, _)| width).sum::<f32>() + 2.0 * CONTROL_GAP;
+        let available_toggles = if has_reference {
+            TOGGLES.len()
+        } else {
+            TOGGLES.len() - 1
+        };
+        let toggle_width = TOGGLES[..available_toggles]
+            .iter()
+            .map(|(width, _)| width + CONTROL_GAP)
+            .sum::<f32>()
+            - CONTROL_GAP;
         let fit_width = FIT_WIDTHS.into_iter().sum::<f32>() + CONTROL_GAP;
         let wide = pane_width >= toggle_width + fit_width + 3.0 * OVERLAY_INSET;
+        let reference_wrapped = has_reference && pane_width < toggle_width + 2.0 * OVERLAY_INSET;
         let mut x = view.x + OVERLAY_INSET;
         let y = view.y + OVERLAY_INSET;
+        let row_step = CONTROL_HEIGHT + 2.0 * OVERLAY_PADDING + CONTROL_GAP;
         let toggles = TOGGLES.map(|(width, action)| {
+            if reference_wrapped && action == Action::ToggleReference {
+                return (
+                    Rect::new(view.x + OVERLAY_INSET, y + row_step, width, CONTROL_HEIGHT),
+                    action,
+                );
+            }
             let rect = Rect::new(x, y, width, CONTROL_HEIGHT);
             x = rect.right() + CONTROL_GAP;
             (rect, action)
         });
         let toggle_count = toggles
             .iter()
+            .take(available_toggles)
             .take_while(|(rect, _)| {
                 rect.right() + OVERLAY_PADDING <= view.right()
                     && rect.bottom() + OVERLAY_PADDING <= view.bottom()
@@ -114,8 +145,12 @@ impl Layout {
             .count();
         let fit_y = if wide {
             y
+        } else if reference_wrapped
+            && pane_width < REFERENCE_TOGGLE_WIDTH + fit_width + 3.0 * OVERLAY_INSET
+        {
+            y + 2.0 * row_step
         } else {
-            y + CONTROL_HEIGHT + 2.0 * OVERLAY_PADDING + CONTROL_GAP
+            y + row_step
         };
         let fit_visible = pane_width >= fit_width + 2.0 * OVERLAY_INSET
             && fit_y + CONTROL_HEIGHT + OVERLAY_PADDING <= view.bottom();
@@ -141,19 +176,27 @@ impl Layout {
             sidebar_limit,
             view,
             feeds,
-            timeline: Timeline::new(Rect::new(MARGIN, dock_y, width, DOCK_HEIGHT)),
+            timeline: Timeline::new(Rect::new(MARGIN, dock_y, width, dock_height), has_reference),
             divider,
             video_available,
             toggles,
             toggle_count,
+            reference_wrapped,
             fit,
             grayscale,
         }
     }
 
-    fn control_groups(&self) -> [&[(Rect, Action)]; 2] {
+    fn control_groups(&self) -> [&[(Rect, Action)]; 3] {
+        let toggles = &self.toggles[..self.toggle_count];
+        let split = if self.reference_wrapped {
+            toggles.len().min(3)
+        } else {
+            toggles.len()
+        };
         [
-            &self.toggles[..self.toggle_count],
+            &toggles[..split],
+            &toggles[split..],
             self.fit.as_ref().map_or(&[], |fit| fit.as_slice()),
         ]
     }
@@ -178,23 +221,29 @@ impl Layout {
 
     pub fn draw(&self, ty: &Typography, layers: &Layers, mouse: Vec2, resizing: bool) {
         mask_scene_corners(self.view);
-        let [toggles, fit] = self.control_groups();
+        let [toggles, reference_toggle, fit] = self.control_groups();
         let grayscale = self.grayscale.as_slice();
-        for background in [toggles, fit, grayscale]
+        for background in [toggles, reference_toggle, fit, grayscale]
             .into_iter()
             .filter_map(control_background)
         {
             rounded(background, PANEL_RADIUS, PANEL);
         }
-        for &(rect, action) in toggles.iter().chain(grayscale) {
+        for &(rect, action) in toggles.iter().chain(reference_toggle).chain(grayscale) {
             let (label, active, enabled) = match action {
                 Action::ToggleCloud => ("Point cloud", layers.cloud, true),
                 Action::ToggleCameras => ("Cameras", layers.cameras, true),
                 Action::ToggleVideo => ("Video", self.feeds.is_some(), self.video_available),
+                Action::ToggleReference => ("Reference", layers.reference, true),
                 Action::ToggleGrayscale => ("Grayscale", layers.grayscale, true),
                 _ => unreachable!(),
             };
-            draw_toggle(ty, rect, label, active, enabled, mouse);
+            let accent = if action == Action::ToggleReference {
+                reference::COLOR
+            } else {
+                PATH
+            };
+            draw_toggle(ty, rect, label, active, enabled, mouse, accent);
         }
 
         for (&(rect, _), label) in fit.iter().zip(["Fit scene", "Fit rig"]) {
@@ -269,7 +318,15 @@ impl Layout {
     }
 }
 
-fn draw_toggle(ty: &Typography, rect: Rect, label: &str, on: bool, enabled: bool, mouse: Vec2) {
+fn draw_toggle(
+    ty: &Typography,
+    rect: Rect,
+    label: &str,
+    on: bool,
+    enabled: bool,
+    mouse: Vec2,
+    accent: Color,
+) {
     let hovered = enabled && rect.contains(mouse);
     if hovered {
         rounded(rect, 5.0, HOVER);
@@ -293,7 +350,7 @@ fn draw_toggle(ty: &Typography, rect: Rect, label: &str, on: bool, enabled: bool
         rounded(
             Rect::new(center.x - 8.0, center.y + 9.0, 16.0, 2.0),
             1.0,
-            PATH,
+            accent,
         );
     }
 }
@@ -314,6 +371,7 @@ pub(super) enum Action {
     ToggleCloud,
     ToggleCameras,
     ToggleVideo,
+    ToggleReference,
     ToggleGrayscale,
     FitScene,
     FitRig,
@@ -377,22 +435,44 @@ pub(super) struct Timeline {
     pub next: Rect,
     pub track: Rect,
     show_frame: bool,
+    split_readouts: bool,
 }
 
 impl Timeline {
-    fn new(dock: Rect) -> Self {
+    fn new(dock: Rect, has_reference: bool) -> Self {
         let left = dock.x + 12.0;
-        let y = dock.center().y - 17.0;
         let show_frame = dock.w >= 345.0;
-        let track_end = dock.right() - if show_frame { 161.0 } else { 18.0 };
+        let split_readouts = has_reference && dock.w >= 510.0;
+        let (track_y, track_height) = if has_reference && !show_frame {
+            (dock.y + 34.0, 32.0)
+        } else if has_reference {
+            (dock.center().y - 20.0, 40.0)
+        } else {
+            (dock.center().y - 17.0, 34.0)
+        };
+        let y = track_y + (track_height - 34.0) * 0.5;
+        let readout_width = if split_readouts {
+            276.0
+        } else if show_frame {
+            161.0
+        } else {
+            18.0
+        };
+        let track_end = dock.right() - readout_width;
         let track_x = left + 118.0;
         Self {
             dock,
             play: Rect::new(left + 32.0, y, 38.0, 34.0),
             previous: Rect::new(left, y, 28.0, 34.0),
             next: Rect::new(left + 74.0, y, 28.0, 34.0),
-            track: Rect::new(track_x, y, (track_end - track_x).max(1.0), 34.0),
+            track: Rect::new(
+                track_x,
+                track_y,
+                (track_end - track_x).max(1.0),
+                track_height,
+            ),
             show_frame,
+            split_readouts,
         }
     }
 
@@ -430,35 +510,157 @@ impl Timeline {
         } else {
             0.0
         };
+        let mut current_bar_color = None;
         if self.track.w > 1.0 {
-            let rail = Rect::new(self.track.x, y - 2.5, self.track.w, 5.0);
-            rounded(rail, 2.5, TRACK);
-            let elapsed = rail.w * progress;
-            if elapsed > 0.0 {
-                rounded(Rect::new(rail.x, rail.y, elapsed, rail.h), 2.5, PATH);
-            }
-            if duration > 0.0 {
-                let radius = if playback.scrubbing || self.track.contains(mouse) {
-                    6.0
-                } else {
-                    4.5
-                };
-                draw_circle(rail.x + elapsed, y, radius, PATH);
+            if let Some(reference) = &scene.reference {
+                current_bar_color = self.draw_error_track(reference, duration, progress);
+            } else {
+                let rail = Rect::new(self.track.x, y - 2.5, self.track.w, 5.0);
+                rounded(rail, 2.5, TRACK);
+                let elapsed = rail.w * progress;
+                if elapsed > 0.0 {
+                    rounded(Rect::new(rail.x, rail.y, elapsed, rail.h), 2.5, PATH);
+                }
+                if duration > 0.0 {
+                    let radius = if playback.scrubbing || self.track.contains(mouse) {
+                        6.0
+                    } else {
+                        4.5
+                    };
+                    draw_circle(rail.x + elapsed, y, radius, PATH);
+                }
             }
         }
+        self.draw_readouts(ty, scene, playback.seconds, frame, current_bar_color);
+    }
+
+    fn draw_readouts(
+        &self,
+        ty: &Typography,
+        scene: &Scene,
+        seconds: f64,
+        frame: usize,
+        current_bar_color: Option<Color>,
+    ) {
+        let end = self.dock.right() - 14.0;
+        let center_y = self.dock.center().y;
+        let playback_end = if self.split_readouts {
+            let separator = end - 125.0;
+            draw_line(
+                separator,
+                center_y - 17.0,
+                separator,
+                center_y + 17.0,
+                1.0,
+                TRACK,
+            );
+            separator - 14.0
+        } else {
+            end
+        };
         if self.show_frame {
-            let time = format!("{:.2} / {:.2} s", playback.seconds, duration);
-            let position = format!("Frame {} / {}", frame + 1, scene.frames.len());
-            let end = self.dock.right() - 14.0;
-            ty.label(&time, end - ty.label_width(&time, 13), y - 7.0, 13, TEXT);
+            let current = format!("{seconds:.2}");
+            let duration = format!(" / {:.2} s", scene.duration());
+            let frame_label = format!("Frame {} / {}", frame + 1, scene.frames.len());
+            let time_y = if scene.reference.is_some() && !self.split_readouts {
+                self.dock.y + 13.0
+            } else {
+                center_y - 8.0
+            };
+            let duration_x = playback_end - ty.width(&duration, 12);
+            ty.label(
+                &current,
+                duration_x - ty.label_width(&current, 14),
+                time_y,
+                14,
+                TEXT,
+            );
+            ty.text(&duration, duration_x, time_y, 12, MUTED);
             ty.text(
-                &position,
-                end - ty.width(&position, 12),
-                y + 10.0,
-                12,
+                &frame_label,
+                playback_end - ty.width(&frame_label, 11),
+                time_y + 16.0,
+                11,
                 MUTED,
             );
         }
+        if let Some(reference) = &scene.reference {
+            let (error, angle, color) =
+                reference.error_at(scene.frames[frame].seconds).map_or_else(
+                    || ("—".to_owned(), String::new(), MUTED),
+                    |error| {
+                        (
+                            format!("{:.2} mm", error.position_m * 1_000.0),
+                            format!("  ·  {:.2}°", error.orientation_deg),
+                            current_bar_color.unwrap_or(MUTED),
+                        )
+                    },
+                );
+            let peak = format!("{:.2} mm peak", reference.peak_m * 1_000.0);
+            let error_y = if self.split_readouts {
+                center_y - 8.0
+            } else if self.show_frame {
+                self.dock.y + 47.0
+            } else {
+                self.dock.y + 11.0
+            };
+            let angle_x = end - ty.width(&angle, 11);
+            ty.label(
+                &error,
+                angle_x - ty.label_width(&error, 14),
+                error_y,
+                14,
+                color,
+            );
+            ty.text(&angle, angle_x, error_y, 11, MUTED);
+            ty.text(&peak, end - ty.width(&peak, 11), error_y + 16.0, 11, MUTED);
+        }
+    }
+
+    fn draw_error_track(
+        &self,
+        reference: &Reference,
+        duration: f64,
+        progress: f32,
+    ) -> Option<Color> {
+        let track = self.track;
+        let playhead = track.x + track.w * progress;
+        let baseline = track.bottom() - 4.0;
+        draw_line(track.x, baseline, track.right(), baseline, 1.0, TRACK);
+
+        let count = (track.w / 4.0).floor().max(1.0) as usize;
+        let spacing = track.w / count as f32;
+        let current_bin = error_bin_index(f64::from(progress), count);
+        let mut current_color = None;
+        // Peak pooling keeps short spikes visible even on a narrow timeline.
+        let peaks = error_bin_peaks(&reference.errors, duration, count);
+        for (index, peak) in peaks.into_iter().enumerate() {
+            let Some(peak) = peak else { continue };
+            let x = track.x + spacing * (index as f32 + 0.5);
+            let severity = if reference.peak_m > 0.0 {
+                (peak / reference.peak_m) as f32
+            } else {
+                0.0
+            };
+            let height = 2.0 + severity * (track.h - 8.0);
+            let color = error_color(severity);
+            if index == current_bin {
+                current_color = Some(color);
+            }
+            draw_line(x, baseline - height, x, baseline, spacing.min(2.0), color);
+        }
+        if duration > 0.0 {
+            draw_line(
+                playhead,
+                track.y + 1.0,
+                playhead,
+                track.bottom() - 1.0,
+                1.5,
+                PATH,
+            );
+            draw_circle(playhead, track.y + 1.0, 2.5, PATH);
+        }
+        current_color
     }
 
     fn step_button(&self, rect: Rect, dir: f32, enabled: bool, mouse: Vec2) {
@@ -482,6 +684,30 @@ impl Timeline {
             color,
         );
     }
+}
+
+fn error_color(severity: f32) -> Color {
+    let (low, high, mix) = if severity <= 0.5 {
+        (ERROR_LOW, ERROR_MID, severity * 2.0)
+    } else {
+        (ERROR_MID, ERROR_HIGH, severity * 2.0 - 1.0)
+    };
+    Color::from_vec(low.to_vec() * (1.0 - mix) + high.to_vec() * mix)
+}
+
+fn error_bin_peaks(errors: &[TimedError], duration: f64, count: usize) -> Vec<Option<f64>> {
+    let mut peaks = vec![None; count];
+    for error in errors {
+        let relative = error.seconds / duration.max(f64::EPSILON);
+        let bin = error_bin_index(relative, count);
+        let peak: &mut Option<f64> = &mut peaks[bin];
+        *peak = Some(peak.map_or(error.position_m, |value| value.max(error.position_m)));
+    }
+    peaks
+}
+
+fn error_bin_index(progress: f64, count: usize) -> usize {
+    ((progress * count as f64) as usize).min(count - 1)
 }
 
 pub(super) struct Typography {
@@ -575,7 +801,7 @@ mod tests {
             (vec2(1180.0, 780.0), 354.0, false),
             (vec2(720.0, 540.0), 750.0, true),
         ] {
-            let layout = Layout::new(size, true, sidebar_width);
+            let layout = Layout::new(size, true, sidebar_width, true);
             let fit = layout.fit.unwrap();
             assert_eq!(fit[0].0.y > layout.toggles[0].0.y, wraps);
             for (rect, action) in layout.toggles.into_iter().chain(fit) {
@@ -588,12 +814,47 @@ mod tests {
             assert!(layout.action(grayscale.center()) == Some(Action::ToggleGrayscale));
             assert!(grayscale.bottom() < layout.feeds.unwrap().y);
             assert!(
-                Layout::new(size, false, sidebar_width).action(grayscale.center())
+                Layout::new(size, false, sidebar_width, true).action(grayscale.center())
                     != Some(Action::ToggleGrayscale)
             );
             assert!(layout.timeline.dock.y > layout.view.bottom());
             assert!(layout.timeline.dock.y > layout.feeds.unwrap().bottom());
             assert!(layout.timeline.next.right() < layout.timeline.track.x);
+            let no_reference = Layout::new(size, true, sidebar_width, false);
+            assert!(
+                no_reference.action(layout.toggles[3].0.center()) != Some(Action::ToggleReference)
+            );
+            assert_eq!(no_reference.timeline.dock.h, DOCK_HEIGHT);
+            assert_eq!(layout.toggles[3].0.w, REFERENCE_TOGGLE_WIDTH);
+            assert!(
+                fit.iter()
+                    .all(|(rect, _)| !rect.overlaps(&layout.toggles[3].0))
+            );
         }
+    }
+
+    #[test]
+    fn error_track_keeps_the_peak_in_each_bin_and_leaves_unsampled_bins_empty() {
+        let errors = [(0.0, 0.001), (0.1, 0.006), (0.2, 0.002), (1.0, 0.003)].map(
+            |(seconds, position_m)| TimedError {
+                seconds,
+                position_m,
+                orientation_deg: 0.0,
+            },
+        );
+        assert_eq!(
+            error_bin_peaks(&errors, 1.0, 4),
+            [Some(0.006), None, None, Some(0.003)]
+        );
+        assert_eq!(error_bin_index(0.2, 4), 0);
+        assert_eq!(error_bin_index(0.25, 4), 1);
+        assert_eq!(error_bin_index(1.0, 4), 3);
+    }
+
+    #[test]
+    fn error_colors_run_from_green_to_amber_to_red() {
+        assert_eq!(error_color(0.0), ERROR_LOW);
+        assert_eq!(error_color(0.5), ERROR_MID);
+        assert_eq!(error_color(1.0), ERROR_HIGH);
     }
 }

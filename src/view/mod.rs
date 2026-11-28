@@ -1,6 +1,7 @@
 mod cloud;
 mod highlight;
 mod point_color;
+mod reference;
 mod scene;
 mod ui;
 mod video;
@@ -41,6 +42,7 @@ struct Layers {
     cameras: bool,
     video: bool,
     grayscale: bool,
+    reference: bool,
 }
 
 struct Playback {
@@ -206,9 +208,10 @@ async fn display(scene: Scene, recording: PathBuf) {
         cameras: true,
         video: true,
         grayscale: false,
+        reference: scene.reference.is_some(),
     };
     let mut feed = Feed::new(recording, scene.frames.len());
-    let mut orbit = Orbit::new(scene.center, scene.radius, scene.view_basis);
+    let mut orbit = Orbit::new(scene.rig_center, scene.rig_radius, scene.view_basis);
     let mut strokes = Strokes::new();
     let mut selection = None;
     let mut highlights = Vec::new();
@@ -230,10 +233,11 @@ async fn display(scene: Scene, recording: PathBuf) {
         let clicked = is_mouse_button_pressed(MouseButton::Left);
         let pressed = is_mouse_button_down(MouseButton::Left);
         let size = vec2(screen_width(), screen_height());
-        let mut layout = Layout::new(size, layers.video, sidebar.width);
+        let has_reference = scene.reference.is_some();
+        let mut layout = Layout::new(size, layers.video, sidebar.width, has_reference);
         let resizing = sidebar.update(&layout, mouse, clicked, pressed);
         if resizing {
-            layout = Layout::new(size, layers.video, sidebar.width);
+            layout = Layout::new(size, layers.video, sidebar.width, has_reference);
             orbit.drag = None;
         }
         let action = if clicked && !resizing {
@@ -245,9 +249,10 @@ async fn display(scene: Scene, recording: PathBuf) {
             Some(Action::ToggleCloud) => layers.cloud = !layers.cloud,
             Some(Action::ToggleCameras) => layers.cameras = !layers.cameras,
             Some(Action::ToggleGrayscale) => layers.grayscale = !layers.grayscale,
+            Some(Action::ToggleReference) => layers.reference = !layers.reference,
             Some(Action::ToggleVideo) => {
                 layers.video = !layers.video;
-                layout = Layout::new(size, layers.video, sidebar.width);
+                layout = Layout::new(size, layers.video, sidebar.width, has_reference);
             }
             _ => {}
         }
@@ -309,7 +314,7 @@ async fn display(scene: Scene, recording: PathBuf) {
         if layers.cloud {
             cloud::draw(&points, &material, viewport, 2.6);
         }
-        scene.draw(&camera, view.h, frame, layers.cameras, &mut strokes);
+        scene.draw(&camera, view.h, frame, &layers, &mut strokes);
         if !highlights.is_empty() {
             cloud::draw(&highlights, &highlight_material, viewport, 5.4);
         }
