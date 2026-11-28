@@ -1,29 +1,19 @@
 use std::{
-    fs::File,
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
 };
 
+use crate::calibration::{Calibration, Camera};
 use anyhow::{Context, Result, ensure};
-use nalgebra::{Matrix3, Point3, Vector2};
+use nalgebra::{Point3, Vector2};
 use opencv::{
     core::{self, Mat},
     prelude::*,
 };
 use serde::Deserialize;
 
-#[derive(Deserialize)]
-pub(super) struct Camera {
-    pub fx: f64,
-    pub fy: f64,
-    pub cx: f64,
-    pub cy: f64,
-    pub width: i32,
-    pub height: i32,
-    #[serde(default)]
-    distortion: Vec<f64>,
-}
+const MAX_STEREO_SKEW_MS: f64 = 1.0;
 
 impl Camera {
     pub fn project(&self, p: Point3<f64>) -> Vector2<f64> {
@@ -39,85 +29,14 @@ impl Camera {
     }
 }
 
-#[derive(Deserialize)]
-struct StereoTransform {
-    translation_m: [f64; 3],
-    rotation_matrix_3x3_rowmajor: [f64; 9],
-}
-
-#[derive(Deserialize)]
-pub(super) struct ImuTransform {
-    pub matrix_4x4_rowmajor: [f64; 16],
-}
-
-#[derive(Deserialize)]
-pub(super) struct Calibration {
-    pub left: Camera,
-    pub right: Camera,
-    baseline_m: Option<f64>,
-    stereo_transform: Option<StereoTransform>,
-    pub imu_to_left_camera: Option<ImuTransform>,
-}
-
 impl Calibration {
-    pub fn read(path: &Path) -> Result<Self> {
-        let path = path.join("calibration.json");
-        let calibration: Self = serde_json::from_reader(BufReader::new(File::open(&path)?))
-            .with_context(|| format!("reading {}", path.display()))?;
-        let (l, r) = (&calibration.left, &calibration.right);
-        ensure!(
-            l.width == r.width && l.height == r.height && l.width >= 32 && l.height >= 32,
-            "stereo calibration must specify matching image sizes of at least 32 pixels"
-        );
-        for camera in [l, r] {
-            ensure!(
-                camera.fx > 0.0
-                    && camera.fy > 0.0
-                    && [camera.fx, camera.fy, camera.cx, camera.cy]
-                        .iter()
-                        .all(|v| v.is_finite()),
-                "invalid camera intrinsics"
-            );
-            ensure!(
-                camera.distortion.iter().all(|v| v.abs() < 1e-6),
-                "the stereo tracker requires rectified images"
-            );
-        }
-        ensure!(
-            (l.fx - r.fx).abs() < 1e-3 && (l.fy - r.fy).abs() < 1e-3,
-            "rectified cameras must share focal lengths"
-        );
-        if let Some(stereo) = &calibration.stereo_transform {
-            let rotation = Matrix3::from_row_slice(&stereo.rotation_matrix_3x3_rowmajor);
-            ensure!(
-                (rotation - Matrix3::identity()).norm() < 1e-3
-                    && stereo.translation_m[1].abs() < 1e-4
-                    && stereo.translation_m[2].abs() < 1e-4,
-                "the stereo tracker requires a horizontal baseline and rectified cameras"
-            );
-        }
-        let baseline = calibration.baseline().context("missing stereo baseline")?;
-        ensure!(
-            baseline.is_finite() && baseline > 0.0,
-            "expected a positive stereo baseline"
-        );
-        Ok(calibration)
-    }
-
-    pub fn baseline(&self) -> Option<f64> {
-        self.stereo_transform
-            .as_ref()
-            .map(|t| t.translation_m[0])
-            .or(self.baseline_m)
-    }
-
     pub fn triangulate(&self, left: core::Point2f, right: core::Point2f) -> Option<Point3<f64>> {
         let lx = (f64::from(left.x) - self.left.cx) / self.left.fx;
         let rx = (f64::from(right.x) - self.right.cx) / self.right.fx;
         let ly = (f64::from(left.y) - self.left.cy) / self.left.fy;
         let ry = (f64::from(right.y) - self.right.cy) / self.right.fy;
         let disparity = lx - rx;
-        if disparity <= 0.0 || (ly - ry).abs() * self.left.fy > 0.9 {
+        if disparity <= 0.0 || (ly - ry).abs() * self.left.fy > 2.5 {
             return None;
         }
         let z = self.baseline()? / disparity;
@@ -127,23 +46,133 @@ impl Calibration {
     }
 }
 
-pub(super) fn timestamps(folder: &Path) -> Result<Vec<f64>> {
+pub(super) fn timestamps(folder: &Path) -> Result<(Vec<f64>, bool)> {
     let mut reader = csv::Reader::from_path(folder.join("timestamps.csv"))?;
+    let headers = reader.headers()?;
+    let paired = headers.iter().eq(["timestamp_ms", "right_timestamp_ms"]);
     ensure!(
-        reader.headers()?.iter().eq(["timestamp_ms"]),
-        "expected a timestamp_ms CSV column"
+        paired || headers.iter().eq(["timestamp_ms"]),
+        "expected timestamp_ms with optional right_timestamp_ms"
     );
-    let values = reader
-        .deserialize::<(f64,)>()
-        .map(|row| row.map(|v| v.0))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if paired {
+        let pairs = reader
+            .deserialize::<(f64, f64)>()
+            .collect::<csv::Result<Vec<_>>>()?;
+        let (left, right): (Vec<_>, Vec<_>) = pairs.into_iter().unzip();
+        validate_timestamps(&left)?;
+        validate_timestamps(&right)?;
+        validate_stereo_times(&left, &right, "capture")?;
+        Ok((left, true))
+    } else {
+        let left = reader
+            .deserialize::<(f64,)>()
+            .map(|row| row.map(|v| v.0))
+            .collect::<csv::Result<Vec<_>>>()?;
+        validate_timestamps(&left)?;
+        let left_pts = presentation_times(&folder.join("left.mp4"))?;
+        let right_pts = presentation_times(&folder.join("right.mp4"))?;
+        validate_stereo_times(&left_pts, &right_pts, "video presentation")?;
+        ensure!(
+            left.len() == left_pts.len(),
+            "videos have {} frames but timestamps.csv has {} rows",
+            left_pts.len(),
+            left.len()
+        );
+        Ok((left, false))
+    }
+}
+
+fn validate_timestamps(times: &[f64]) -> Result<()> {
     ensure!(
-        !values.is_empty()
-            && values.iter().all(|t| t.is_finite())
-            && values.windows(2).all(|t| t[0] < t[1]),
+        !times.is_empty()
+            && times.iter().all(|t| t.is_finite())
+            && times.windows(2).all(|t| {
+                let difference = t[1] - t[0];
+                difference.is_finite() && difference > 0.0
+            }),
         "frame timestamps must be finite and strictly increasing"
     );
-    Ok(values)
+    Ok(())
+}
+
+fn validate_stereo_times(left: &[f64], right: &[f64], kind: &str) -> Result<()> {
+    ensure!(
+        left.len() == right.len(),
+        "left and right {kind} timelines differ in length ({} and {})",
+        left.len(),
+        right.len()
+    );
+    for (i, (&left, &right)) in left.iter().zip(right).enumerate() {
+        let skew = (left - right).abs();
+        ensure!(
+            skew <= MAX_STEREO_SKEW_MS,
+            "stereo {kind} timestamp skew at row {} is {skew:.3} ms (maximum {MAX_STEREO_SKEW_MS} ms)",
+            i + 1
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct VideoTiming {
+    streams: Vec<StreamTiming>,
+    packets: Vec<PacketTiming>,
+}
+
+#[derive(Deserialize)]
+struct StreamTiming {
+    time_base: String,
+}
+
+#[derive(Deserialize)]
+struct PacketTiming {
+    pts: i64,
+}
+
+fn presentation_times(path: &Path) -> Result<Vec<f64>> {
+    let timing = || -> Result<_> {
+        let output = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=time_base:packet=pts",
+                "-of",
+                "json",
+                "-i",
+            ])
+            .arg(path)
+            .output()
+            .context("starting ffprobe. Install it with FFmpeg and put it on PATH")?;
+        ensure!(
+            output.status.success(),
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        let timing: VideoTiming = serde_json::from_slice(&output.stdout)?;
+        let stream = timing.streams.first().context("missing video stream")?;
+        let (numerator, denominator) = stream
+            .time_base
+            .split_once('/')
+            .context("invalid video time base")?;
+        let milliseconds = numerator.parse::<f64>()? / denominator.parse::<f64>()? * 1000.0;
+        ensure!(
+            milliseconds.is_finite() && milliseconds > 0.0,
+            "invalid video time base"
+        );
+        let mut times: Vec<_> = timing
+            .packets
+            .into_iter()
+            .map(|p| p.pts as f64 * milliseconds)
+            .collect();
+        // Packets for B-frames may be listed in decode order.
+        times.sort_unstable_by(f64::total_cmp);
+        validate_timestamps(&times)?;
+        Ok(times)
+    };
+    timing().with_context(|| format!("reading presentation timestamps from {}", path.display()))
 }
 
 pub(super) struct Video {

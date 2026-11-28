@@ -26,5 +26,12 @@ fn main() -> Result<()> {
         "Mean orientation error: {:.9} deg",
         errors.mean_orientation_deg
     );
+    println!("Position RMSE: {:.9} m", errors.rmse_position_m);
+    println!("Orientation RMSE: {:.9} deg", errors.rmse_orientation_deg);
+    if let Some(scale) = errors.position_scale_factor {
+        println!("Position scale factor (estimate to reference): {scale:.9}");
+    } else {
+        println!("Position scale factor (estimate to reference): unavailable");
+    }
     Ok(())
 }

@@ -28,5 +28,5 @@ jobs:
           echo "PKG_CONFIG_PATH=$(brew --prefix opencv@4)/lib/pkgconfig" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
       - run: cargo +stable fmt --all -- --check
-      - run: cargo +stable clippy --release --locked --all-targets -- -D warnings
-      - run: cargo +stable test --release --locked
+      - run: cargo +stable clippy --release --locked --all-targets --all-features -- -D warnings
+      - run: cargo +stable test --release --locked --all-features
