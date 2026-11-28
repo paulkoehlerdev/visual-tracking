@@ -196,6 +196,17 @@ pub(super) fn adjust(
         pose_ids[index] = Some(id);
     }
 
+    // A match between just two frames has no third frame to confirm it. Give such
+    // tracks less influence when there are few revisits to constrain the path.
+    let revisit_tracks = landmarks
+        .iter()
+        .filter(|landmark| {
+            landmark.observations.last().unwrap().frame - landmark.observations[0].frame
+                >= 2 * TRACK_AGE
+        })
+        .count();
+    let weak_revisits = movable.len() >= 4 * TRACK_AGE && revisit_tracks < movable.len() / 10;
+
     // Sample long tracks for speed. Stagger sampling so every frame keeps observations.
     let observations = landmarks
         .iter()
@@ -203,6 +214,7 @@ pub(super) fn adjust(
         .map(|(id, landmark)| {
             let first = landmark.observations[0].frame;
             let last = landmark.observations.len() - 1;
+            let weight_scale = if weak_revisits && last == 1 { 0.1 } else { 1.0 };
             landmark
                 .observations
                 .iter()
@@ -213,7 +225,10 @@ pub(super) fn adjust(
                             || i == last
                             || (i + id) % 2 == 0
                             || observation.frame - first >= TRACK_AGE))
-                        .then_some(observation)
+                        .then_some(Observation {
+                            weight: observation.weight * weight_scale,
+                            ..observation
+                        })
                 })
                 .collect()
         })
