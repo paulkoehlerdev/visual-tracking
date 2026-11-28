@@ -8,6 +8,7 @@ use super::{Calibration, Landmark, Observation, Pose, bundle, matching, vision};
 
 const POSE_ERROR: f64 = 6.0;
 const LANDMARK_ERROR: f64 = 5.0;
+const LOCAL_STEREO_OFFSET: usize = 10;
 
 pub(super) struct Reconstruction {
     pub poses: Vec<Option<Pose>>,
@@ -18,6 +19,13 @@ struct InitialMap {
     poses: Vec<Option<Pose>>,
     points: Vec<Option<Point3<f64>>>,
     registered: usize,
+}
+
+#[derive(Clone, Copy)]
+enum PoseLandmarks {
+    Initial,
+    NearbyStereo,
+    NearbyStereoOrInitial,
 }
 
 pub(super) fn run(
@@ -42,13 +50,30 @@ pub(super) fn run(
         "too few verified stereo tracks to initialize a reconstruction"
     );
     let matrices = [calibration.left.matrix()?, calibration.right.matrix()?];
-    let mut map = register_poses(calibration, &matrices, &tracks, &frames, seed, false)?;
-    if map.poses.iter().zip(&frames).any(|(pose, observations)| {
-        pose.is_none() && observations.len() >= vision::MIN_POSE_INLIERS
-    }) {
-        eprintln!("Retrying pose registration with nearby stereo landmarks");
-        // Start at the same seed so improved correspondences can guide the entire reconstruction.
-        match register_poses(calibration, &matrices, &tracks, &frames, seed, true) {
+    let mut map = register_poses(
+        calibration,
+        &matrices,
+        &tracks,
+        &frames,
+        seed,
+        PoseLandmarks::Initial,
+    )?;
+    // Run the nearby-only pass from the seed so weak global landmarks cannot establish poses
+    // that later act as stereo anchors. A separate mixed pass can help where stereo is sparse.
+    for (mode, description) in [
+        (PoseLandmarks::NearbyStereo, "nearby stereo landmarks"),
+        (
+            PoseLandmarks::NearbyStereoOrInitial,
+            "nearby stereo landmarks and the initial map",
+        ),
+    ] {
+        if !map.poses.iter().zip(&frames).any(|(pose, observations)| {
+            pose.is_none() && observations.len() >= vision::MIN_POSE_INLIERS
+        }) {
+            break;
+        }
+        eprintln!("Retrying pose registration with {description}");
+        match register_poses(calibration, &matrices, &tracks, &frames, seed, mode) {
             Ok(retry) if retry.registered > map.registered => map = retry,
             Ok(_) => {}
             Err(error) => eprintln!("Nearby stereo registration failed: {error:#}"),
@@ -127,9 +152,14 @@ fn register_poses(
     tracks: &[Vec<Observation>],
     frames: &[Vec<(usize, usize)>],
     seed: usize,
-    use_nearby_stereo: bool,
+    landmark_source: PoseLandmarks,
 ) -> Result<InitialMap> {
     let frame_count = frames.len();
+    let stereo_offset = match landmark_source {
+        PoseLandmarks::Initial => None,
+        PoseLandmarks::NearbyStereo => Some(LOCAL_STEREO_OFFSET),
+        PoseLandmarks::NearbyStereoOrInitial => Some(matching::MAX_NEARBY_OFFSET),
+    };
     let mut poses = vec![None; frame_count];
     let mut points = vec![None; tracks.len()];
     let mut support = vec![[0; 2]; frame_count];
@@ -143,9 +173,11 @@ fn register_poses(
         for &(id, index) in &frames[last] {
             let track = &tracks[id];
             if points[id].is_some() {
-                if use_nearby_stereo && stereo(calibration, &track[index]).is_some() {
+                if let Some(offset) = stereo_offset
+                    && stereo(calibration, &track[index]).is_some()
+                {
                     // A new stereo anchor can improve correspondences without adding any.
-                    for observation in nearby_observations(track, last) {
+                    for observation in nearby_observations(track, last, offset) {
                         new_stereo_support[observation.frame] = true;
                     }
                 }
@@ -184,12 +216,16 @@ fn register_poses(
             let observations: Vec<_> = frames[frame]
                 .iter()
                 .filter_map(|&(id, index)| {
-                    let mut point = points[id]?;
+                    let initial = points[id]?;
                     let track = &tracks[id];
-                    if use_nearby_stereo {
-                        point =
-                            nearby_stereo_point(calibration, &poses, track, frame).unwrap_or(point);
-                    }
+                    let nearby = stereo_offset.and_then(|offset| {
+                        nearby_stereo_point(calibration, &poses, track, frame, offset)
+                    });
+                    let point = match landmark_source {
+                        PoseLandmarks::Initial => initial,
+                        PoseLandmarks::NearbyStereo => nearby?,
+                        PoseLandmarks::NearbyStereoOrInitial => nearby.unwrap_or(initial),
+                    };
                     Some((point, track[index]))
                 })
                 .collect();
@@ -219,9 +255,13 @@ fn stereo(calibration: &Calibration, observation: &Observation) -> Option<Point3
     calibration.triangulate(observation.pixels[0]?, observation.pixels[1]?)
 }
 
-fn nearby_observations(track: &[Observation], frame: usize) -> impl Iterator<Item = &Observation> {
-    let start = frame.saturating_sub(matching::MAX_NEARBY_OFFSET);
-    let end = frame.saturating_add(matching::MAX_NEARBY_OFFSET);
+fn nearby_observations(
+    track: &[Observation],
+    frame: usize,
+    offset: usize,
+) -> impl Iterator<Item = &Observation> {
+    let start = frame.saturating_sub(offset);
+    let end = frame.saturating_add(offset);
     let first = track.partition_point(|observation| observation.frame < start);
     track[first..]
         .iter()
@@ -233,9 +273,10 @@ fn nearby_stereo_point(
     poses: &[Option<Pose>],
     track: &[Observation],
     frame: usize,
+    offset: usize,
 ) -> Option<Point3<f64>> {
     // Local stereo limits the effect of pose and depth error accumulated across the map.
-    let (_, pose, local) = nearby_observations(track, frame)
+    let (_, pose, local) = nearby_observations(track, frame, offset)
         .filter_map(|observation| {
             Some((
                 observation.frame.abs_diff(frame),
@@ -395,8 +436,14 @@ mod tests {
             observe(23, 40.0),
         ];
 
-        let point = nearby_stereo_point(&calibration, &poses, &track, 20).unwrap();
+        let point =
+            nearby_stereo_point(&calibration, &poses, &track, 20, LOCAL_STEREO_OFFSET).unwrap();
         assert!((point - Point3::new(3.0, 0.0, 1.0)).norm() < 1e-10);
-        assert!(nearby_stereo_point(&calibration, &poses, &track, 39).is_none());
+        assert!(
+            nearby_stereo_point(&calibration, &poses, &track, 33, LOCAL_STEREO_OFFSET).is_some()
+        );
+        assert!(
+            nearby_stereo_point(&calibration, &poses, &track, 34, LOCAL_STEREO_OFFSET).is_none()
+        );
     }
 }

@@ -249,51 +249,26 @@ fn match_and_register(
     mut match_pairs: impl FnMut(&[[usize; 2]]) -> Result<Vec<Vec<matching::Match>>>,
 ) -> Result<Registration> {
     let mut graph = matching::Graph::new(frames);
-    let mut append_pairs = |graph: &mut matching::Graph, pairs: &[[usize; 2]]| -> Result<()> {
-        eprintln!(
-            "Matching {} image pairs with RootSIFT on {backend}",
-            pairs.len()
-        );
-        let mut completed = 0;
-        let mut next_report = 64;
-        for batch in pairs.chunks(batch_size) {
-            graph.add_pairs(calibration, batch, match_pairs(batch)?)?;
-            completed += batch.len();
-            if completed >= next_report {
-                eprintln!("Matched {completed}/{} image pairs", pairs.len());
-                next_report += 1024;
-            }
+    let image_pairs = pairs.len();
+    eprintln!("Matching {image_pairs} image pairs with RootSIFT on {backend}");
+    let mut completed = 0;
+    let mut next_report = 64;
+    for batch in pairs.chunks(batch_size) {
+        graph.add_pairs(calibration, batch, match_pairs(batch)?)?;
+        completed += batch.len();
+        if completed >= next_report {
+            eprintln!("Matched {completed}/{image_pairs} image pairs");
+            next_report += 1024;
         }
-        Ok(())
-    };
-    append_pairs(&mut graph, pairs)?;
-    let mut image_pairs = pairs.len();
-    if std::env::var("VT_DENSE").is_ok() {
-        let extra = matching::recovery_pairs(frames, pairs);
-        append_pairs(&mut graph, &extra)?;
-        image_pairs += extra.len();
     }
     let tracks = graph.tracks();
     let start = Instant::now();
-    let mut reconstruction = reconstruct::run(calibration, frames, tracks);
-    let mut duration = start.elapsed();
-    if reconstruction.is_err() {
-        let extra_pairs = matching::recovery_pairs(frames, pairs);
-        if !extra_pairs.is_empty() {
-            eprintln!("Initial registration failed. Trying more temporal pairs.");
-            append_pairs(&mut graph, &extra_pairs)?;
-            image_pairs += extra_pairs.len();
-            let tracks = graph.tracks();
-            let start = Instant::now();
-            reconstruction = reconstruct::run(calibration, frames, tracks);
-            duration += start.elapsed();
-        }
-    }
+    let reconstruction = reconstruct::run(calibration, frames, tracks)?;
     Ok(Registration {
-        reconstruction: reconstruction?,
+        reconstruction,
         backend,
         image_pairs,
-        duration,
+        duration: start.elapsed(),
     })
 }
 

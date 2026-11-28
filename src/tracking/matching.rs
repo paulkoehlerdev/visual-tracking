@@ -19,8 +19,7 @@ pub(super) struct Match {
 }
 
 pub(super) const MAX_NEARBY_OFFSET: usize = 15;
-const NEARBY_OFFSETS: [usize; 8] = [1, 2, 3, 4, 5, 6, 10, MAX_NEARBY_OFFSET];
-const KEYFRAME_STRIDE: usize = 20;
+const KEYFRAME_STRIDE: usize = 5;
 const MIN_PAIR_INLIERS: usize = 12;
 const MAX_TEMPORAL_MATCHES: usize = 256;
 const GEOMETRIC_ERROR: f64 = 2.5;
@@ -30,45 +29,16 @@ pub(super) fn image_pairs(frames: usize) -> Vec<[usize; 2]> {
     // Stereo matches lead the list so their observations anchor the image points.
     let mut pairs: Vec<_> = (0..frames).map(|i| [2 * i, 2 * i + 1]).collect();
     for start in 0..frames {
-        let nearby = NEARBY_OFFSETS
-            .into_iter()
-            .map(|offset| start + offset)
-            .take_while(|&end| end < frames);
-        let next_keyframe = if start.is_multiple_of(KEYFRAME_STRIDE) {
-            start + KEYFRAME_STRIDE
+        let local_end = (start + MAX_NEARBY_OFFSET + 1).min(frames);
+        let first_distant_keyframe = if start.is_multiple_of(KEYFRAME_STRIDE) {
+            local_end.next_multiple_of(KEYFRAME_STRIDE)
         } else {
             frames
         };
-        for end in nearby.chain((next_keyframe..frames).step_by(KEYFRAME_STRIDE)) {
-            pairs.push([2 * start, 2 * end]);
-            if end == start + 1 {
-                pairs.push([2 * start, 2 * end + 1]);
-                pairs.push([2 * start + 1, 2 * end]);
-            }
-            pairs.push([2 * start + 1, 2 * end + 1]);
-        }
-    }
-    pairs
-}
-
-pub(super) fn recovery_pairs(frames: usize, matched: &[[usize; 2]]) -> Vec<[usize; 2]> {
-    const RECOVERY_KEYFRAME_STRIDE: usize = 10;
-    let matched: HashSet<_> = matched.iter().copied().collect();
-    let mut pairs = Vec::new();
-    for start in 0..frames {
-        let local_end = (start + 16).min(frames);
-        let distant = (local_end.div_ceil(RECOVERY_KEYFRAME_STRIDE) * RECOVERY_KEYFRAME_STRIDE
-            ..frames)
-            .step_by(RECOVERY_KEYFRAME_STRIDE)
-            .take_while(|_| start.is_multiple_of(RECOVERY_KEYFRAME_STRIDE));
-        for end in (start + 1..local_end).chain(distant) {
-            for a in 2 * start..2 * start + 2 {
-                for b in 2 * end..2 * end + 2 {
-                    if !matched.contains(&[a, b]) {
-                        pairs.push([a, b]);
-                    }
-                }
-            }
+        let distant_keyframes = (first_distant_keyframe..frames).step_by(KEYFRAME_STRIDE);
+        for end in (start + 1..local_end).chain(distant_keyframes) {
+            let (a, b) = (2 * start, 2 * end);
+            pairs.extend([[a, b], [a, b + 1], [a + 1, b], [a + 1, b + 1]]);
         }
     }
     pairs
@@ -361,33 +331,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schedules_stereo_neighbor_and_keyframe_pairs_once() {
-        let pairs = image_pairs(31);
-        let unique: HashSet<_> = pairs.iter().copied().collect();
-        assert_eq!(unique.len(), pairs.len());
-        for (i, pair) in pairs.iter().take(31).enumerate() {
-            assert_eq!(*pair, [2 * i, 2 * i + 1]);
-        }
-        assert_eq!(image_pairs(601).len(), 12_255);
-        for [a, b] in [[0, 1], [3, 4]] {
-            for l in 0..2 {
-                for r in 0..2 {
-                    assert!(unique.contains(&[2 * a + l, 2 * b + r]));
+    fn schedules_each_stereo_local_and_keyframe_pair_once() {
+        for frames in [0, 1, 2, 16, 17, 31, 34] {
+            let actual = image_pairs(frames);
+            let mut expected: Vec<_> = (0..frames).map(|i| [2 * i, 2 * i + 1]).collect();
+            for a in 0..frames {
+                for b in a + 1..frames {
+                    if b - a <= 15 || (a % 5 == 0 && b % 5 == 0) {
+                        for side_a in 0..2 {
+                            for side_b in 0..2 {
+                                expected.push([2 * a + side_a, 2 * b + side_b]);
+                            }
+                        }
+                    }
                 }
             }
+            assert_eq!(actual, expected);
         }
-        for [a, b] in [[0, 6], [0, 15], [0, 20]] {
-            assert!(unique.contains(&[2 * a, 2 * b]));
-            assert!(unique.contains(&[2 * a + 1, 2 * b + 1]));
-            assert!(!unique.contains(&[2 * a, 2 * b + 1]));
-        }
-        assert!(!unique.contains(&[0, 16]));
-        assert!(!unique.contains(&[2, 60]));
-
-        let recovery = recovery_pairs(31, &pairs);
-        let dense: HashSet<_> = recovery.iter().chain(&pairs).copied().collect();
-        assert_eq!(dense.len(), pairs.len() + recovery.len());
-        assert!(dense.contains(&[0, 16]));
-        assert!(dense.contains(&[20, 61]));
+        assert_eq!(image_pairs(600).len(), 63_264);
+        assert_eq!(image_pairs(601).len(), 63_793);
+        assert_eq!(image_pairs(602).len(), 63_854);
     }
 }

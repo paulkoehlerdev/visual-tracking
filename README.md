@@ -67,10 +67,9 @@ The position scale factor is fitted on unique timestamp matches. A factor below 
 
 ## How tracking works
 
-1. FFmpeg decodes both videos to grayscale in batches. The tracker keeps descriptors and keypoint intensities and releases each batch of decoded frames. It schedules same-time stereo pairs, both cameras' temporal pairs at offsets of 1–6, 10 and 15 frames, cross-camera pairs at adjacent timestamps, and same-camera pairs across keyframes every 20 frames.
+1. FFmpeg decodes both videos to grayscale in batches. The tracker keeps descriptors and keypoint intensities and releases each batch of decoded frames. It matches the left and right image at each timestamp. Across timestamps, it matches every frame to the next 15 and matches every fifth frame to every later keyframe. Each timestamp pair is processed once using all four camera combinations (left–left, left–right, right–left, and right–right).
 2. The matcher keeps reciprocal matches that pass a nearest-neighbor ratio test. Metal computes each descriptor distance once for both search directions. The CPU path reuses a search index per image. Stereo calibration and OpenCV verify the matches, then observations of the same image point form tracks.
 3. The tracker triangulates an initial metric map from stereo. It registers each rig pose using OpenCV PnP with 3D landmarks seen by either camera. It adds landmarks as more cameras register.
-   If initial registration fails, the tracker searches additional temporal pairs and reuses the existing matches.
 4. Global bundle adjustment jointly refines rig poses, landmarks, intrinsics, and the right camera's principal-point offset. Each fit uses Huber loss per image measurement, weights RootSIFT observations by keypoint size, and stops when an accepted step improves the objective by at most 0.01%. Two chi-square outlier checks each trigger a refit if they remove observations. Calibrated gyro rotations can constrain the solve. The tracker fills remaining pose gaps and exports the reconstruction.
 
 Run `cargo test --release --locked` for scoring and tracking tests, including synthetic stereo and gyro timing regressions. GitHub Actions runs the checks on Linux and macOS.
