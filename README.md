@@ -2,7 +2,7 @@
 
 **Millimeter-accurate 6-DoF motion for a handheld radar scanner, from stereo video and an IMU.**
 
-![Viewer showing the reconstruction of seq01](docs/viewer.png)
+![Viewer showing a reconstructed recording](docs/viewer.png)
 
 _Our viewer: the estimated path with the reference overlaid, the stereo rig, the sparse 3D landmarks and the error for each frame on the timeline. Yellow marks what the cameras measure in the current frame._
 
@@ -18,16 +18,16 @@ The challenge provides 20 recordings of a hand-moved stereo camera with IMU data
 
 The tracker is an offline stereo structure-from-motion pipeline written in Rust:
 
-1. **Features:** we detect RootSIFT keypoints in every left and right image.
+1. **Features:** we detect up to 550 RootSIFT keypoints in every left and right image.
 2. **Matching:** we match the two cameras at each timestamp, each frame to its neighbors, and keyframes to each other so revisited areas get linked. Matching runs on the GPU with Metal, and matches chain into tracks across many frames.
 3. **Mapping:** stereo triangulation with the known baseline gives a map in meters from the start, and PnP registers each camera pose against it.
 4. **IMU sync:** we estimate the time offset between camera and IMU, then use the gyro to constrain the rotation between frames.
-5. **Bundle adjustment:** one global solve refines all poses, landmarks and the calibration together, with a robust loss and several rounds of outlier rejection.
+5. **Bundle adjustment:** one global solve refines all poses, landmarks and a small correction to the camera calibration together, with a robust loss and two rounds of outlier rejection.
 
 ## Challenges we ran into
 
-Millimeters are unforgiving. At this accuracy, small calibration errors show up in the result, so we refine the calibration inside the solve instead of trusting it as given. Camera and IMU timestamps are offset by up to tens of milliseconds, and the gyro only helped once we estimated that offset. Wrong matches also pull poses off, so every match is checked against the stereo geometry and outliers are removed during the solve.
+Millimeters are unforgiving. At this accuracy, small calibration errors show up in the result, so we refine the calibration inside the solve instead of trusting it as given. Camera and IMU timestamps are offset by up to tens of milliseconds, and the gyro only helped once we estimated that offset. Wrong matches also pull poses off, so every match is checked against the stereo geometry and outliers are removed during the solve. Finally, settings that helped on one recording often hurt on another. We chose one configuration on five recordings and checked it on four others. Along the way we also tried KLT feature tracking, but it was less accurate than plain RootSIFT matching, so the final tracker leaves it out.
 
 ## Accomplishments that we're proud of
 
-On the labeled recordings, the tracker reaches a median position error of 1.36 mm and a mean orientation error of 0.19°, with a tracked pose for every frame and no gaps. We're also proud of the viewer, which shows the trajectory, the point cloud and both camera feeds in sync, with the error for each frame on the timeline.
+Across nine labeled recordings, the tracker reaches an average position error (RMSE) of 1.55 mm, and under 1 mm on the best one, with a tracked pose for every frame and no gaps. We're also proud of the viewer, which shows the trajectory, the point cloud and both camera feeds in sync, with the error for each frame on the timeline.
