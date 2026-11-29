@@ -30,4 +30,4 @@ Millimeters are unforgiving. At this accuracy, small calibration errors show up 
 
 ## Accomplishments that we're proud of
 
-Across nine labeled recordings, the tracker reaches an average position error (RMSE) of 1.55 mm, and under 1 mm on the best one, with a tracked pose for every frame and no gaps. We're also proud of the viewer, which shows the trajectory, the point cloud and both camera feeds in sync, with the error for each frame on the timeline.
+On the ten labeled recordings, the tracker reaches a median position error of 1.42 mm and a median orientation error of 0.17°, and nine of them stay below 2.2 mm. Every frame gets a tracked pose, with no gaps. We're also proud of the viewer, which shows the trajectory, the point cloud and both camera feeds in sync, with the error for each frame on the timeline.
