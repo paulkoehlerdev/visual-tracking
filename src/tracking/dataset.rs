@@ -14,6 +14,8 @@ use opencv::{
 use serde::Deserialize;
 
 const MAX_STEREO_SKEW_MS: f64 = 1.0;
+pub(super) const MIN_STEREO_DEPTH_M: f64 = 0.14;
+pub(super) const MAX_STEREO_DEPTH_M: f64 = 8.0;
 
 impl Camera {
     pub fn project(&self, p: Point3<f64>) -> Vector2<f64> {
@@ -40,7 +42,7 @@ impl Calibration {
             return None;
         }
         let z = self.baseline()? / disparity;
-        (0.14..8.0)
+        (MIN_STEREO_DEPTH_M..MAX_STEREO_DEPTH_M)
             .contains(&z)
             .then(|| Point3::new(lx * z, (ly + ry) * 0.5 * z, z))
     }
@@ -185,7 +187,7 @@ pub(super) struct Video {
 
 impl Video {
     pub fn open(path: &Path, camera: &Camera) -> Result<Self> {
-        // Y4M gives us the dimensions and frame boundaries. Only the luma plane is written to the pipe.
+        // Extract the luma plane and retain frame boundaries with Y4M.
         let mut child = Command::new("ffmpeg")
             .args([
                 "-nostdin",

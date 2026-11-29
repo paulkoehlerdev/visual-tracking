@@ -4,14 +4,19 @@ use std::sync::Mutex;
 use anyhow::{Result, anyhow};
 use opencv::{
     core::{KeyPoint, Mat, Point2f, ToInputArray, Vector, no_array},
-    features2d::SIFT,
     flann::{Index, KDTreeIndexParams, SearchParams},
     prelude::*,
 };
 
+opencv::opencv_branch_5! {
+    use opencv::features::SIFT;
+}
+opencv::not_opencv_branch_5! {
+    use opencv::features2d::SIFT;
+}
+
 use super::matching::Match;
 
-const MAX_FEATURES: i32 = 700;
 pub(super) const RATIO_SQUARED: f32 = 0.8 * 0.8;
 
 pub(super) struct Features {
@@ -23,10 +28,10 @@ pub(super) struct Features {
 }
 
 impl Features {
-    pub fn detect(image: &Mat) -> Result<Self> {
+    pub fn detect(image: &Mat, feature_limit: i32) -> Result<Self> {
         // Set the feature limit separately for compatibility across OpenCV 4 versions.
         let mut sift = SIFT::create_def()?;
-        sift.set_n_features(std::env::var("VT_FEATURES").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_FEATURES))?;
+        sift.set_n_features(feature_limit)?;
         let mut points = Vector::<KeyPoint>::new();
         let mut descriptors = Mat::default();
         sift.detect_and_compute(image, &no_array(), &mut points, &mut descriptors, false)?;

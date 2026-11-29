@@ -34,7 +34,7 @@ target/release/score "$recording/trajectory.txt" data/results/seq01/trajectory.t
 - OpenCV extracts RootSIFT descriptors on the CPU. On Apple silicon, Metal searches for reciprocal descriptor matches. The CPU uses OpenCV's FLANN indexes when Metal is unavailable.
 - The tracker reports the fitted disparity correction in pixels. Add this value to the disparity computed with the supplied intrinsics. The fit keeps the metric baseline fixed and uses only the recording's measurements.
 
-Pass `--refine-radial-distortion` to fit and report a residual `k1` for each rectified camera. Bundle adjustment applies `1 + k1 * r²` to normalized image coordinates, with a prior centered at zero.
+The tracker uses one Rust pipeline and a fixed 550-feature budget per image for all recordings. RootSIFT provides stereo and temporal correspondences, which form tracks after geometric verification. Bundle adjustment jointly refines camera poses, landmarks, and the stereo calibration correction using Huber loss. Tracking uses the videos, calibration, timestamps, and optional IMU measurements. The benchmark scorer reads the reference trajectory afterward.
 
 ### Sensor timestamps
 
@@ -44,31 +44,33 @@ After camera registration, the tracker estimates a constant offset from visual r
 
 ## Benchmark with make
 
-Run `make` to list the targets. `make bench` builds the tracker, runs it on the labeled recordings in `data/dataset_extracted` and writes the outputs to `data/results/SEQ`. A progress line shows the overall bar, the elapsed time, the ETA and the tracker's current stage. Each finished recording prints its runtime and errors. At the end a Markdown table lists runtime, mean, max and RMSE errors and scale per recording, with means, and the run saves it to `data/results/report.md`.
+Run `make` to list the targets. `make bench` builds the tracker and scores the fixed tracker on seq01–seq09 in `data/dataset_extracted`. It writes each recording to `data/results/SEQ` and the combined report to `data/results/report.md`. The report includes position RMSE in the **Pos RMSE (mm)** column.
 
 ```sh
-make bench                                   # seq01–seq10
-make bench 1 2 3                             # seq01, seq02, seq03
-make bench 4-7 OUT=data/results/exp1 TRACK_FLAGS=--refine-radial-distortion
-make bench-all                               # all 20; unlabeled recordings get runtime only
+make bench                                   # seq01–seq09
+make bench 1 2 3                             # seq01–seq03
+make bench 4-7 OUT=data/results/range
+make bench-all                               # all 20 recordings
 make report 1-10 OUT=results/ensemble        # table for existing outputs, without re-running
 make view 3                                  # open the viewer, tracking seq03 first if needed
 make view 1 2 3                              # one viewer window per recording
 ```
 
-Give the recordings as words after the target: numbers (`3`), ranges (`4-7`), comma lists (`1,5,9`), names (`seq04`) or `labeled`, `unlabeled` and `all`. Without them `bench` and `report` use `SEQS` (default `labeled`) and `view` uses `SEQ` (default `1`). Each tracker log is kept in `OUT/SEQ/track.log`, and `VERBOSE=1` streams it instead of the progress line.
+The scorer reads the supplied reference poses after tracking. [Benchmark notes](docs/benchmarks.md#single-configuration-rust-benchmark)
+
+Give recordings as numbers (`3`), ranges (`4-7`), comma lists (`1,5,9`), names (`seq04`) or groups (`scored`, `labeled`, `unlabeled`, `all`). Without a selection, `bench` and `report` use `SEQS=scored` and `view` uses `SEQ=1`. Each tracker log is kept in `OUT/SEQ/track.log`. Set `VERBOSE=1` to stream the logs.
 
 ## Submission
 
-The challenge asks for a `trajectory.txt` for each of the ten recordings issued without one (seq11–seq20). Each file needs one line per video frame, in the same order and with the same timestamps as that recording's `timestamps.csv`. Each line is `timestamp_ms tx ty tz qx qy qz qw`, with translation in meters and the quaternion in x, y, z, w order.
+Task 1 takes `submission_task1_<team name>.zip` with ten files at the archive root, `seq11.txt` through `seq20.txt`. Each file has one line per video frame in `timestamps.csv` order. Each line is `timestamp_ms tx ty tz qx qy qz qw`, with translation in meters and a unit quaternion in x, y, z, w order.
 
 ```sh
-make submit                                  # track seq11–seq20, check them, write data/submission.zip
-make submit 13                               # re-track only seq13, then check and zip all ten again
-make submit FROM=results/ensemble            # check and zip existing outputs instead of tracking
+make submit TEAM_NAME=accidentally-good
+make submit 13 TEAM_NAME=accidentally-good
+make submit TEAM_NAME=accidentally-good FROM=data/submission
 ```
 
-`make results` does the same as `make submit`. The tracker outputs go to `data/submission/SEQ`. The check confirms that every file has one pose per frame, matching timestamps within 1 µs, eight finite numbers per line and a unit quaternion. The zip is written only if all ten files pass, and it holds `seqNN/trajectory.txt` for each recording. The challenge slides don't say how to hand the files in.
+`make results` does the same as `make submit`. The tracker writes its trajectories under `data/submission/SEQ`. The packager checks the pose count, matches timestamps within 1 µs, and verifies finite coordinates and unit quaternions. It writes the exact CSV timestamps into the ZIP. Use `SUBMISSION` to choose a different directory while keeping the required filename.
 
 ## View a reconstruction
 
@@ -91,6 +93,8 @@ cargo run --release --locked --no-default-features --bin score -- reference.csv 
 
 CSV and whitespace-delimited challenge files use the same eight columns. A header is optional. The scorer matches each reference timestamp within 1 ms and fills gaps using the last matched pose, using the first match for leading gaps. It rigidly aligns positions and independently aligns orientations before reporting mean errors, position and orientation RMSE, and timestamp coverage. The standalone scorer only needs Rust.
 
+Pass `--worst-frames 10` to append the ten timestamps with the largest aligned position errors. Each row gives the timestamp in milliseconds, position error in millimeters, and orientation error in degrees.
+
 The position scale factor is fitted on unique timestamp matches. A factor below 1 means the estimate is too large, and a factor above 1 means it is too small.
 
 ## How tracking works
@@ -102,4 +106,4 @@ The position scale factor is fitted on unique timestamp matches. A factor below 
 
 Run `cargo test --release --locked` for scoring and tracking tests, including synthetic stereo and gyro timing regressions. GitHub Actions runs the checks on Linux and macOS.
 
-The benchmark report includes historical results for the previous tracking pipeline. [Recording benchmarks](docs/benchmarks.md)
+The benchmark notes include historical results and the KLT and RootSIFT accuracy investigation. [Recording benchmarks](docs/benchmarks.md)

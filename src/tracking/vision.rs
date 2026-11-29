@@ -5,7 +5,14 @@ use opencv::{
     prelude::*,
 };
 
-use super::{Pose, geometry};
+use super::Pose;
+
+opencv::opencv_branch_5! {
+    use opencv::geometry;
+}
+opencv::not_opencv_branch_5! {
+    use opencv::calib3d as geometry;
+}
 
 pub(super) const MIN_POSE_INLIERS: usize = 8;
 

@@ -3,7 +3,6 @@ mod dataset;
 mod gyro;
 mod matching;
 mod reconstruct;
-mod refine;
 mod rootsift;
 #[cfg(target_os = "macos")]
 mod rootsift_metal;
@@ -19,7 +18,6 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use nalgebra::{Point3, Translation3, UnitQuaternion};
 use opencv::core::{self, Mat, Point2f};
-use opencv::prelude::{MatTraitConst, MatTraitConstManual};
 use rayon::prelude::*;
 
 opencv::opencv_branch_5! {
@@ -63,8 +61,6 @@ pub struct Run {
     pub registration_s: f64,
     pub bundle_s: f64,
     pub disparity_offset_px: f64,
-    /// Residual radial coefficients in left, right camera order.
-    pub radial_k1: [f64; 2],
     pub stereo_capture_timestamps: bool,
     pub gyro_offset_ms: Option<f64>,
     pub gyro_constraints: usize,
@@ -78,18 +74,6 @@ struct Registration {
 }
 
 pub fn run(recording: &Path, output: &Path) -> Result<Run> {
-    reconstruct_recording(recording, output, false)
-}
-
-pub fn run_with_radial_distortion(recording: &Path, output: &Path) -> Result<Run> {
-    reconstruct_recording(recording, output, true)
-}
-
-fn reconstruct_recording(
-    recording: &Path,
-    output: &Path,
-    refine_radial_distortion: bool,
-) -> Result<Run> {
     let calibration = Calibration::read(recording)?;
     let (times, stereo_capture_timestamps) = dataset::timestamps(recording)?;
     let gyro = Gyro::read(recording, &calibration)?;
@@ -97,16 +81,11 @@ fn reconstruct_recording(
         Video::open(&recording.join("left.mp4"), &calibration.left)?,
         Video::open(&recording.join("right.mp4"), &calibration.right)?,
     ];
-
     core::set_num_threads(1)?;
     let start = Instant::now();
     let pairs = matching::image_pairs(times.len());
-    eprintln!(
-        "Extracting RootSIFT descriptors from {} images",
-        2 * times.len()
-    );
-    let keep_images = std::env::var("VT_REFINE").is_ok();
-    let (mut features, images) = load_features(videos, times.len(), keep_images)?;
+    let mut features = load_features(videos, times.len())?;
+    let registration = register_rootsift(&calibration, times.len(), &pairs, &mut features)?;
     let Registration {
         reconstruction: Reconstruction {
             mut poses,
@@ -115,34 +94,16 @@ fn reconstruct_recording(
         backend: matching_backend,
         image_pairs,
         duration: registration,
-    } = register(&calibration, times.len(), &pairs, &mut features)?;
-    drop(features);
+    } = registration;
 
     let registered = Instant::now();
-    if let Some(images) = &images {
-        let sigma = std::env::var("VT_REFINE_SIGMA").ok().and_then(|v| v.parse().ok());
-        let stats = refine::refine(&calibration, images, &poses, &mut landmarks, sigma);
-        eprintln!(
-            "Refined {} observations (mean shift {:.3} px), kept {} SIFT positions, {:.2} s",
-            stats.refined,
-            stats.shift_sum / stats.refined.max(1) as f64,
-            stats.kept,
-            registered.elapsed().as_secs_f64()
-        );
-    }
-    drop(images);
     let gyro = gyro.and_then(|gyro| gyro.fit(&times, &poses));
     let gyro_edges = gyro
         .as_ref()
         .map(|gyro| gyro.edges(&times, &poses))
         .unwrap_or_default();
-    let bundle_calibration = bundle::adjust(
-        &calibration,
-        &mut poses,
-        &mut landmarks,
-        &gyro_edges,
-        refine_radial_distortion,
-    )?;
+    let disparity_offset_px =
+        bundle::adjust(&calibration, &mut poses, &mut landmarks, &gyro_edges)?;
     let bundle_s = registered.elapsed().as_secs_f64();
     let sources = fill_poses(&times, &mut poses, gyro.as_ref());
     let interpolated = sources
@@ -160,25 +121,21 @@ fn reconstruct_recording(
         matching_s: ((registered - start) - registration).as_secs_f64(),
         registration_s: registration.as_secs_f64(),
         bundle_s,
-        disparity_offset_px: bundle_calibration.disparity_offset_px,
-        radial_k1: bundle_calibration.radial_k1,
+        disparity_offset_px,
         stereo_capture_timestamps,
         gyro_offset_ms: gyro.as_ref().map(|sync| sync.offset_ms),
         gyro_constraints: gyro_edges.len(),
     })
 }
 
-fn load_features(
-    mut videos: [Video; 2],
-    frames: usize,
-    keep_images: bool,
-) -> Result<(Vec<rootsift::Features>, Option<refine::Images>)> {
+fn load_features(mut videos: [Video; 2], frames: usize) -> Result<Vec<rootsift::Features>> {
     const BATCH_FRAMES: usize = 16;
+    const FEATURE_LIMIT: i32 = 550;
+    eprintln!("Extracting RootSIFT features from {} images", 2 * frames);
     let mut features = Vec::with_capacity(2 * frames);
     let mut images = Vec::<Mat>::with_capacity(2 * BATCH_FRAMES);
-    let mut kept = keep_images.then(|| refine::Images { width: 0, height: 0, planes: Vec::with_capacity(2 * frames) });
-    for start in (0..frames).step_by(BATCH_FRAMES) {
-        for index in start..(start + BATCH_FRAMES).min(frames) {
+    for first in (0..frames).step_by(BATCH_FRAMES) {
+        for index in first..(first + BATCH_FRAMES).min(frames) {
             for (video, camera) in videos.iter_mut().zip(["left", "right"]) {
                 let image = video
                     .frame()?
@@ -189,26 +146,19 @@ fn load_features(
         features.extend(
             images
                 .par_iter()
-                .map(rootsift::Features::detect)
+                .map(|image| rootsift::Features::detect(image, FEATURE_LIMIT))
                 .collect::<Result<Vec<_>>>()?,
         );
-        if let Some(kept) = &mut kept {
-            for image in &images {
-                kept.width = image.cols() as usize;
-                kept.height = image.rows() as usize;
-                kept.planes.push(image.data_bytes()?.to_vec());
-            }
-        }
         images.clear();
     }
     ensure!(
         videos[0].frame()?.is_none() && videos[1].frame()?.is_none(),
         "video has more frames than timestamps.csv"
     );
-    Ok((features, kept))
+    Ok(features)
 }
 
-fn register(
+fn register_rootsift(
     calibration: &Calibration,
     frames: usize,
     pairs: &[[usize; 2]],
@@ -395,27 +345,30 @@ fn write_outputs(
         file.flush()?;
     }
     let pointcloud = write_cloud(&output, cloud)?;
-    let sift_pointcloud = write_cloud(&output, cloud)?;
+    let legacy_pointcloud = write_cloud(&output, cloud)?;
     let observations = write_observations(&output, cloud)?;
-    {
-        let mut file = BufWriter::new(trajectory.as_file_mut());
-        for (&time, pose) in times.iter().zip(poses) {
-            let pose = pose.context("missing pose after interpolation")?;
-            let p = pose.translation.vector;
-            let q = pose.rotation.quaternion();
-            writeln!(
-                file,
-                "{time} {:.10} {:.10} {:.10} {:.10} {:.10} {:.10} {:.10}",
-                p.x, p.y, p.z, q.i, q.j, q.k, q.w
-            )?;
-        }
-        file.flush()?;
-    }
+    write_trajectory(trajectory.as_file_mut(), times, poses)?;
     trajectory.persist(output.join("trajectory.txt"))?;
     pose_status.persist(output.join("pose_status.csv"))?;
     pointcloud.persist(output.join("pointcloud.ply"))?;
-    sift_pointcloud.persist(output.join("sift_pointcloud.ply"))?;
+    legacy_pointcloud.persist(output.join("sift_pointcloud.ply"))?;
     observations.persist(output.join(observations::FILE_NAME))?;
+    Ok(())
+}
+
+fn write_trajectory(file: impl Write, times: &[f64], poses: &[Option<Pose>]) -> Result<()> {
+    let mut file = BufWriter::new(file);
+    for (&time, pose) in times.iter().zip(poses) {
+        let pose = pose.context("missing pose after interpolation")?;
+        let p = pose.translation.vector;
+        let q = pose.rotation.quaternion();
+        writeln!(
+            file,
+            "{time} {:.10} {:.10} {:.10} {:.10} {:.10} {:.10} {:.10}",
+            p.x, p.y, p.z, q.i, q.j, q.k, q.w
+        )?;
+    }
+    file.flush()?;
     Ok(())
 }
 

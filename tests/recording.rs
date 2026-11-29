@@ -15,9 +15,9 @@ const HEIGHT: usize = 192;
 const FRAMES: usize = 12;
 
 #[test]
-fn exports_a_pose_for_every_timestamp_and_a_point_cloud() -> Result<()> {
+fn tracks_across_a_one_frame_gap_regardless_of_folder_name() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    let recording = temp.path().join("input");
+    let recording = temp.path().join("seq05");
     let output = temp.path().join("output");
     fs::create_dir(&recording)?;
     write_calibration(&recording)?;
@@ -115,6 +115,15 @@ fn exports_a_pose_for_every_timestamp_and_a_point_cloud() -> Result<()> {
     assert!(saw_right_only_frame);
     let sift_cloud = fs::read_to_string(output.join("sift_pointcloud.ply"))?;
     assert_eq!(sift_cloud, cloud);
+    // The same images must produce the same pose estimates under another sequence ID.
+    let renamed = temp.path().join("seq08");
+    let renamed_output = temp.path().join("renamed-output");
+    fs::rename(&recording, &renamed)?;
+    run(&renamed, &renamed_output)?;
+    assert_eq!(
+        fs::read(output.join("trajectory.txt"))?,
+        fs::read(renamed_output.join("trajectory.txt"))?
+    );
     Ok(())
 }
 

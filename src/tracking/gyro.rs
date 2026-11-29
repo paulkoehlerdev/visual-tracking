@@ -59,7 +59,6 @@ impl Gyro {
 
         let camera_from_imu = Matrix4::from_row_slice(&transform.matrix_4x4_rowmajor);
         let rotation = camera_from_imu.fixed_view::<3, 3>(0, 0).into_owned();
-        let rotation = if std::env::var("VT_GYRO_INV").is_ok() { rotation.transpose() } else { rotation };
         let mut reader = csv::Reader::from_path(&path)?;
         let (times, rates) = reader
             .deserialize::<Row>()

@@ -17,12 +17,12 @@ use super::{Calibration, Landmark, Observation, Pose, gyro::GyroEdge};
 
 type PoseVector = SVector<f64, 6>;
 type PoseMatrix = SMatrix<f64, 6, 6>;
-type CalibrationVector = SVector<f64, 8>;
-type CalibrationMatrix = SMatrix<f64, 8, 8>;
-type CalibrationPoseCross = SMatrix<f64, 8, 6>;
+type CalibrationVector = SVector<f64, 6>;
+type CalibrationMatrix = SMatrix<f64, 6, 6>;
+type CalibrationPoseCross = SMatrix<f64, 6, 6>;
 type PixelVector = SVector<f64, 4>;
 type PixelJacobian = SMatrix<f64, 4, 3>;
-type CalibrationJacobian = SMatrix<f64, 4, 8>;
+type CalibrationJacobian = SMatrix<f64, 4, 6>;
 
 const REGISTRATION_PIXEL_SCALE: f64 = 1.7;
 const HUBER_DELTA: f64 = 1.7;
@@ -37,48 +37,17 @@ const GYRO_WEIGHT: f64 = 825.0;
 const DENSE_POSE_LIMIT: usize = 1000;
 const GYRO_REFERENCE_MS: f64 = 1000.0 / 30.0;
 const STEREO_OFFSET_UNIT_PX: f64 = 0.75;
-const RADIAL_K1_UNIT: f64 = 0.001;
-// Shared focal lengths and centers, right camera x/y offsets, left and right k1.
-// Give the horizontal offset a weaker prior so the images can resolve a subpixel bias.
-const CALIBRATION_PRIORS_DEFAULT: [f64; 8] = [30.0, 30.0, 30.0, 30.0, 2.0, 30.0, 30.0, 30.0];
-fn calibration_priors() -> [f64; 8] {
-    static PRIORS: std::sync::OnceLock<[f64; 8]> = std::sync::OnceLock::new();
-    *PRIORS.get_or_init(|| {
-        let mut priors = CALIBRATION_PRIORS_DEFAULT;
-        if let Ok(v) = std::env::var("VT_PRIORS") {
-            for (p, x) in priors.iter_mut().zip(v.split(',')) {
-                if let Ok(x) = x.parse() { *p = x; }
-            }
-        }
-        priors
-    })
-}
-
-#[derive(Default)]
-pub(super) struct BundleCalibration {
-    pub disparity_offset_px: f64,
-    pub radial_k1: [f64; 2],
-}
+// Shared focal lengths and centers, then right-camera x/y offsets.
+const CALIBRATION_PRIORS: [f64; 6] = [30.0, 30.0, 30.0, 30.0, 2.0, 30.0];
 
 struct Projection {
     intrinsics: [[f64; 4]; 2],
     baseline: f64,
-    radial_k1: [f64; 2],
-    radial_unit: f64,
 }
 
 impl Projection {
-    fn new(
-        calibration: &Calibration,
-        correction: CalibrationVector,
-        refine_radial_distortion: bool,
-    ) -> Self {
-        let [sx, sy, cx, cy, dx, dy, left_k1, right_k1]: [f64; 8] = correction.into();
-        let radial_unit = if refine_radial_distortion {
-            RADIAL_K1_UNIT
-        } else {
-            0.0
-        };
+    fn new(calibration: &Calibration, correction: CalibrationVector) -> Self {
+        let [sx, sy, cx, cy, dx, dy]: [f64; 6] = correction.into();
         let intrinsics = [&calibration.left, &calibration.right].map(|c| {
             [
                 c.fx * (0.01 * sx).exp(),
@@ -90,8 +59,6 @@ impl Projection {
         let mut model = Self {
             intrinsics,
             baseline: calibration.baseline().unwrap(),
-            radial_k1: [left_k1 * radial_unit, right_k1 * radial_unit],
-            radial_unit,
         };
         model.intrinsics[1][2] += STEREO_OFFSET_UNIT_PX * dx;
         model.intrinsics[1][3] += STEREO_OFFSET_UNIT_PX * dy;
@@ -119,38 +86,18 @@ impl Projection {
             let inverse_depth = 1.0 / p.z;
             let x = p.x * inverse_depth;
             let y = p.y * inverse_depth;
-            let k1 = self.radial_k1[side];
-            let (r2, radial) = if self.radial_unit != 0.0 {
-                let r2 = x * x + y * y;
-                (r2, 1.0 + k1 * r2)
-            } else {
-                (0.0, 1.0)
-            };
-            let u = fx * x * radial;
-            let v = fy * y * radial;
+            let u = fx * x;
+            let v = fy * y;
             error[row] = u + cx - f64::from(pixel.x);
             error[row + 1] = v + cy - f64::from(pixel.y);
             if !JACOBIANS {
                 continue;
             }
 
-            if self.radial_unit == 0.0 {
-                point_jacobian[(row, 0)] = fx * inverse_depth;
-                point_jacobian[(row + 1, 1)] = fy * inverse_depth;
-                point_jacobian[(row, 2)] = -u * inverse_depth;
-                point_jacobian[(row + 1, 2)] = -v * inverse_depth;
-            } else {
-                let d_uv_dx = [fx * (radial + 2.0 * k1 * x * x), fy * (2.0 * k1 * x * y)];
-                let d_uv_dy = [fx * (2.0 * k1 * x * y), fy * (radial + 2.0 * k1 * y * y)];
-                for axis in 0..2 {
-                    point_jacobian[(row + axis, 0)] = d_uv_dx[axis] * inverse_depth;
-                    point_jacobian[(row + axis, 1)] = d_uv_dy[axis] * inverse_depth;
-                    point_jacobian[(row + axis, 2)] =
-                        -(x * d_uv_dx[axis] + y * d_uv_dy[axis]) * inverse_depth;
-                }
-                calibration_jacobian[(row, 6 + side)] = self.radial_unit * fx * x * r2;
-                calibration_jacobian[(row + 1, 6 + side)] = self.radial_unit * fy * y * r2;
-            }
+            point_jacobian[(row, 0)] = fx * inverse_depth;
+            point_jacobian[(row + 1, 1)] = fy * inverse_depth;
+            point_jacobian[(row, 2)] = -u * inverse_depth;
+            point_jacobian[(row + 1, 2)] = -v * inverse_depth;
             calibration_jacobian[(row, 0)] = 0.01 * u;
             calibration_jacobian[(row + 1, 1)] = 0.01 * v;
             calibration_jacobian[(row, 2)] = 2.0;
@@ -170,7 +117,7 @@ pub(super) fn refine_pose(
     mut pose: Pose,
     observations: &[(Point3<f64>, Observation)],
 ) -> Pose {
-    let projection = Projection::new(calibration, CalibrationVector::zeros(), false);
+    let projection = Projection::new(calibration, CalibrationVector::zeros());
     for _ in 0..4 {
         let mut hessian = PoseMatrix::identity() * 1e-4;
         let mut gradient = PoseVector::zeros();
@@ -221,7 +168,6 @@ struct Geometry<'a> {
     observations: Vec<Vec<Observation>>,
     gyro: &'a [GyroEdge],
     pose_count: usize,
-    refine_radial_distortion: bool,
 }
 
 struct Estimate {
@@ -240,7 +186,7 @@ struct PointNormal {
     hessian: Matrix3<f64>,
     gradient: Vector3<f64>,
     cameras: Vec<CameraNormal>,
-    calibration: VariableNormal<8>,
+    calibration: VariableNormal<6>,
 }
 
 struct CameraNormal {
@@ -270,19 +216,11 @@ pub(super) fn adjust(
     poses: &mut [Option<Pose>],
     landmarks: &mut Vec<Landmark>,
     gyro: &[GyroEdge],
-    refine_radial_distortion: bool,
-) -> Result<BundleCalibration> {
+) -> Result<f64> {
     // Let the sparse Cholesky use every core; its dense supernodes dominate each solve.
     faer::set_global_parallelism(faer::Par::rayon(0));
-    let Some(estimate) = fit(
-        calibration,
-        poses,
-        landmarks,
-        gyro,
-        refine_radial_distortion,
-    )?
-    else {
-        return Ok(BundleCalibration::default());
+    let Some(estimate) = fit(calibration, poses, landmarks, gyro)? else {
+        return Ok(0.0);
     };
     for (out, pose) in poses.iter_mut().zip(estimate.camera_from_world) {
         *out = pose.map(|p| p.inverse());
@@ -291,11 +229,8 @@ pub(super) fn adjust(
         landmark.world = point;
     }
     landmarks.retain(|landmark| !landmark.observations.is_empty());
-    Ok(BundleCalibration {
-        // With d = left_x - right_x, increasing the fitted right cx increases corrected d.
-        disparity_offset_px: STEREO_OFFSET_UNIT_PX * estimate.correction[4],
-        radial_k1: std::array::from_fn(|side| RADIAL_K1_UNIT * estimate.correction[6 + side]),
-    })
+    // Increasing the fitted right cx increases the corrected disparity.
+    Ok(STEREO_OFFSET_UNIT_PX * estimate.correction[4])
 }
 
 fn fit(
@@ -303,7 +238,6 @@ fn fit(
     poses: &[Option<Pose>],
     landmarks: &mut [Landmark],
     gyro: &[GyroEdge],
-    refine_radial_distortion: bool,
 ) -> Result<Option<Estimate>> {
     let movable: Vec<_> = poses
         .iter()
@@ -326,89 +260,43 @@ fn fit(
     };
     let mut geometry = Geometry {
         pose_ids,
-        observations: sample_observations(landmarks),
+        observations: landmarks
+            .iter()
+            .map(|landmark| landmark.observations.clone())
+            .collect(),
         gyro,
         pose_count: movable.len(),
-        refine_radial_distortion,
     };
     let mut needs_fit = true;
-    let mut thresholds = OUTLIER_THRESHOLDS.to_vec();
-    if let Some(extra) = std::env::var("VT_OUT3").ok().and_then(|v| v.parse().ok()) {
-        thresholds.push(extra);
-    }
-    for threshold in thresholds {
+    for threshold in OUTLIER_THRESHOLDS {
         if needs_fit {
             needs_fit = geometry
                 .optimize(
                     calibration,
                     &movable,
                     &mut estimate,
-                    if std::env::var("VT_BA_TIGHT").is_ok() { 60 } else { MAX_OUTLIER_PASS_ITERATIONS },
+                    MAX_OUTLIER_PASS_ITERATIONS,
                 )?
                 .is_some();
         }
-        let projection =
-            Projection::new(calibration, estimate.correction, refine_radial_distortion);
+        let projection = Projection::new(calibration, estimate.correction);
         if reject_outliers(landmarks, &estimate, &projection, threshold) {
-            geometry.observations = sample_observations(landmarks);
+            geometry.observations = landmarks
+                .iter()
+                .map(|landmark| landmark.observations.clone())
+                .collect();
             needs_fit = true;
         }
     }
-    if std::env::var("VT_BA_FINAL_ALL").is_ok() {
-        geometry.observations = landmarks.iter().map(|l| l.observations.clone()).collect();
-        needs_fit = true;
-    }
     if needs_fit
         && let Some(change) =
-            geometry.optimize(calibration, &movable, &mut estimate, if std::env::var("VT_BA_TIGHT").is_ok() { 200 } else { MAX_BUNDLE_ITERATIONS })?
+            geometry.optimize(calibration, &movable, &mut estimate, MAX_BUNDLE_ITERATIONS)?
     {
         eprintln!(
             "Bundle reached {MAX_BUNDLE_ITERATIONS} iterations with relative cost decrease {change:.2e}"
         );
     }
-    if std::env::var("VT_BA_STATS").is_ok() {
-        let projection = Projection::new(calibration, estimate.correction, refine_radial_distortion);
-        let mut sums = [[0.0f64; 2]; 2];
-        let mut buckets = [[0usize; 4]; 2];
-        for (landmark, &point) in landmarks.iter().zip(&estimate.points) {
-            for observation in &landmark.observations {
-                let local = estimate.camera_from_world[observation.frame].unwrap() * point;
-                if local.z < 0.01 { continue; }
-                let (error, _, _) = projection.reprojection::<false>(local, observation);
-                for side in 0..2 {
-                    if observation.pixels[side].is_none() { continue; }
-                    let e2 = error.fixed_rows::<2>(2 * side).norm_squared();
-                    sums[side][0] += e2; sums[side][1] += 1.0;
-                    let b = if e2.sqrt() < 0.25 { 0 } else if e2.sqrt() < 0.5 { 1 } else if e2.sqrt() < 1.0 { 2 } else { 3 };
-                    buckets[side][b] += 1;
-                }
-            }
-        }
-        for side in 0..2 {
-            eprintln!("BA residual side {side}: rms {:.3} px over {} obs, <0.25/<0.5/<1/>=1: {:?}", (sums[side][0] / sums[side][1]).sqrt(), sums[side][1], buckets[side]);
-        }
-    }
     Ok(Some(estimate))
-}
-
-fn sample_observations(landmarks: &[Landmark]) -> Vec<Vec<Observation>> {
-    // Bound the size of the sparse pose blocks for tracks visible in many frames.
-    landmarks
-        .iter()
-        .enumerate()
-        .map(|(id, landmark)| {
-            let last = landmark.observations.len().saturating_sub(1);
-            let stride = std::env::var("VT_BA_CAP").ok().and_then(|v| v.parse::<usize>().ok()).map_or(1, |cap| last.div_ceil(cap).max(1));
-            landmark
-                .observations
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &observation)| {
-                    (i == 0 || i == last || (i + id).is_multiple_of(stride)).then_some(observation)
-                })
-                .collect()
-        })
-        .collect()
 }
 
 fn reject_outliers(
@@ -514,11 +402,7 @@ impl Geometry<'_> {
         estimate: &mut Estimate,
         max_iterations: usize,
     ) -> Result<Option<f64>> {
-        let mut projection = Projection::new(
-            calibration,
-            estimate.correction,
-            self.refine_radial_distortion,
-        );
+        let mut projection = Projection::new(calibration, estimate.correction);
         let mut cost = self.cost(estimate, &projection);
         let mut damping = 1e-4;
         let mut relative_decrease = 0.0;
@@ -576,13 +460,12 @@ impl Geometry<'_> {
                         .collect(),
                     correction,
                 };
-                let trial_projection =
-                    Projection::new(calibration, correction, self.refine_radial_distortion);
+                let trial_projection = Projection::new(calibration, correction);
                 let trial_cost = self.cost(&trial, &trial_projection);
                 if trial_cost < cost {
                     relative_decrease = (cost - trial_cost) / cost.max(1e-12);
                     *estimate = trial;
-                    if relative_decrease <= if std::env::var("VT_BA_TIGHT").is_ok() { 1e-10 } else { BUNDLE_FTOL } {
+                    if relative_decrease <= BUNDLE_FTOL {
                         return Ok(None);
                     }
                     projection = trial_projection;
@@ -619,7 +502,7 @@ impl Geometry<'_> {
                             .iter()
                             .enumerate()
                             .map(|(side, sigma)| {
-                                huber_cost(
+                                pixel_cost(
                                     residual.fixed_rows::<2>(2 * side).norm_squared()
                                         / sigma.powi(2),
                                 )
@@ -640,7 +523,7 @@ impl Geometry<'_> {
         let prior: f64 = estimate
             .correction
             .iter()
-            .zip(calibration_priors())
+            .zip(CALIBRATION_PRIORS)
             .map(|(value, weight)| 0.5 * weight * value.powi(2))
             .sum();
         visual + gyro + prior
@@ -668,7 +551,7 @@ impl Geometry<'_> {
             for (side, &sigma) in observation.pixel_sigma.iter().enumerate() {
                 let row = 2 * side;
                 let squared = error.fixed_rows::<2>(row).norm_squared() / sigma.powi(2);
-                let weight = huber_weight(squared) / sigma;
+                let weight = pixel_weight(squared) / sigma;
                 error.fixed_rows_mut::<2>(row).scale_mut(weight);
                 pixel_jacobian.fixed_rows_mut::<2>(row).scale_mut(weight);
                 calibration_jacobian
@@ -711,9 +594,12 @@ impl Geometry<'_> {
         // Recordings of a few hundred frames give a small, nearly full reduced camera system.
         // Assembling it densely in parallel avoids hashing every camera pair of long tracks.
         let dense = self.pose_count <= DENSE_POSE_LIMIT
-            && normals
-                .iter()
-                .all(|normal| normal.cameras.windows(2).all(|pair| pair[0].id < pair[1].id));
+            && normals.iter().all(|normal| {
+                normal
+                    .cameras
+                    .windows(2)
+                    .all(|pair| pair[0].id < pair[1].id)
+            });
         let mut eliminated_by_landmark = Vec::with_capacity(if dense { normals.len() } else { 0 });
         let mut diagonal = vec![PoseMatrix::zeros(); self.pose_count];
         let mut rhs = vec![PoseVector::zeros(); self.pose_count];
@@ -743,7 +629,8 @@ impl Geometry<'_> {
             calibration_diagonal +=
                 calibration.hessian - calibration_eliminated * calibration.point_cross.transpose();
             calibration_rhs += calibration.point_cross * point_rhs - calibration.gradient;
-            let mut eliminated_cameras = Vec::with_capacity(if dense { normal.cameras.len() } else { 0 });
+            let mut eliminated_cameras =
+                Vec::with_capacity(if dense { normal.cameras.len() } else { 0 });
             for (i, camera) in normal.cameras.iter().enumerate() {
                 let id = camera.id;
                 let cross = camera.normal.point_cross;
@@ -768,7 +655,7 @@ impl Geometry<'_> {
                 eliminated_by_landmark.push(eliminated_cameras);
             }
         }
-        for (i, weight) in calibration_priors().into_iter().enumerate() {
+        for (i, weight) in CALIBRATION_PRIORS.into_iter().enumerate() {
             calibration_diagonal[(i, i)] +=
                 weight + damping * (calibration_before_elimination[i] + weight).max(1.0);
             calibration_rhs[i] -= weight * correction[i];
@@ -787,7 +674,7 @@ impl Geometry<'_> {
         }
 
         let calibration_offset = self.pose_count * 6;
-        let size = calibration_offset + 8;
+        let size = calibration_offset + 6;
         let rhs = Col::from_fn(size, |row| {
             if row < calibration_offset {
                 rhs[row / 6][row % 6]
@@ -797,10 +684,20 @@ impl Geometry<'_> {
         });
         let step = if dense {
             let mut matrix = vec![0.0; size * size];
-            add_landmark_blocks(&mut matrix, size, calibration_offset, normals, &eliminated_by_landmark);
+            add_landmark_blocks(
+                &mut matrix,
+                size,
+                calibration_offset,
+                normals,
+                &eliminated_by_landmark,
+            );
             let mut add = |row: usize, column: usize, value: f64| {
                 // Only the lower triangle is read by the factorization.
-                let (row, column) = if row >= column { (row, column) } else { (column, row) };
+                let (row, column) = if row >= column {
+                    (row, column)
+                } else {
+                    (column, row)
+                };
                 matrix[column * size + row] += value;
             };
             for (i, block) in diagonal.iter().enumerate() {
@@ -817,8 +714,8 @@ impl Geometry<'_> {
                     }
                 }
             }
-            for column in 0..8 {
-                for row in column..8 {
+            for column in 0..6 {
+                for row in column..6 {
                     add(
                         calibration_offset + row,
                         calibration_offset + column,
@@ -828,12 +725,17 @@ impl Geometry<'_> {
             }
             for (id, block) in calibration_blocks.iter().enumerate() {
                 for column in 0..6 {
-                    for row in 0..8 {
-                        add(calibration_offset + row, 6 * id + column, block[(row, column)]);
+                    for row in 0..6 {
+                        add(
+                            calibration_offset + row,
+                            6 * id + column,
+                            block[(row, column)],
+                        );
                     }
                 }
             }
-            let Ok(cholesky) = faer::MatRef::from_column_major_slice(&matrix, size, size).llt(Side::Lower)
+            let Ok(cholesky) =
+                faer::MatRef::from_column_major_slice(&matrix, size, size).llt(Side::Lower)
             else {
                 return Ok(None);
             };
@@ -914,8 +816,8 @@ impl Geometry<'_> {
                 }
             }
         }
-        for column in 0..8 {
-            for row in column..8 {
+        for column in 0..6 {
+            for row in column..6 {
                 triplets.push(Triplet::new(
                     calibration_offset + row,
                     calibration_offset + column,
@@ -925,7 +827,7 @@ impl Geometry<'_> {
         }
         for (id, block) in calibration_blocks.iter().enumerate() {
             for column in 0..6 {
-                for row in 0..8 {
+                for row in 0..6 {
                     triplets.push(Triplet::new(
                         calibration_offset + row,
                         6 * id + column,
@@ -1021,26 +923,20 @@ fn add_landmark_blocks(
         });
 }
 
-fn huber_delta() -> f64 {
-    static DELTA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    *DELTA.get_or_init(|| std::env::var("VT_HUBER").ok().and_then(|v| v.parse().ok()).unwrap_or(HUBER_DELTA))
-}
-
-fn huber_cost(squared: f64) -> f64 {
-    let delta = huber_delta();
-    if squared <= delta * delta {
-        0.5 * squared
+fn pixel_cost(squared: f64) -> f64 {
+    if squared > HUBER_DELTA * HUBER_DELTA {
+        HUBER_DELTA * (squared.sqrt() - 0.5 * HUBER_DELTA)
     } else {
-        delta * (squared.sqrt() - 0.5 * delta)
+        0.5 * squared
     }
 }
 
-fn huber_weight(squared: f64) -> f64 {
-    let delta = huber_delta();
-    if squared <= delta * delta {
-        1.0
+// Apply the square-root influence weight to both the residual and its Jacobian.
+fn pixel_weight(squared: f64) -> f64 {
+    if squared > HUBER_DELTA * HUBER_DELTA {
+        (HUBER_DELTA / squared.sqrt()).sqrt()
     } else {
-        (delta / squared.sqrt()).sqrt()
+        1.0
     }
 }
 
@@ -1058,7 +954,7 @@ fn gyro_error(
 ) -> Option<(UnitQuaternion<f64>, Vector3<f64>, f64)> {
     let relative = poses[edge.second]?.rotation * poses[edge.first]?.rotation.inverse();
     // Integrated white rate noise grows with the square root of the elapsed time.
-    let scale = std::env::var("VT_GYRO_W").ok().and_then(|v| v.parse().ok()).unwrap_or(GYRO_WEIGHT) * (GYRO_REFERENCE_MS / edge.duration_ms).sqrt();
+    let scale = GYRO_WEIGHT * (GYRO_REFERENCE_MS / edge.duration_ms).sqrt();
     Some((
         relative,
         (relative * edge.turn).scaled_axis() * scale,
@@ -1071,6 +967,18 @@ mod tests {
     use opencv::core::Point2f;
 
     use super::*;
+
+    #[test]
+    fn pixel_loss_weights_match_the_objective_derivatives() {
+        let epsilon = 1e-6;
+        for residual in [0.1_f64, 0.4, 1.2, 3.0] {
+            let numerical = (pixel_cost((residual + epsilon).powi(2))
+                - pixel_cost((residual - epsilon).powi(2)))
+                / (2.0 * epsilon);
+            let analytic = residual * pixel_weight(residual.powi(2)).powi(2);
+            assert!((numerical - analytic).abs() < 1e-8);
+        }
+    }
 
     fn test_calibration() -> Result<Calibration> {
         let camera = serde_json::json!({
@@ -1135,9 +1043,8 @@ mod tests {
             })
             .collect();
 
-        let fitted = adjust(&calibration, &mut poses, &mut landmarks, &[], false)?;
-        assert_eq!(fitted.radial_k1, [0.0; 2]);
-        let disparity = fitted.disparity_offset_px;
+        let fitted = adjust(&calibration, &mut poses, &mut landmarks, &[])?;
+        let disparity = fitted;
         assert!(
             (disparity - bias_px).abs() < 0.04,
             "estimated {disparity} px"
@@ -1153,122 +1060,6 @@ mod tests {
                 .iter()
                 .all(|obs| obs.pixels.iter().all(Option::is_some))
         }));
-        Ok(())
-    }
-
-    #[test]
-    fn radial_projection_jacobians_match_finite_differences() -> Result<()> {
-        let calibration = test_calibration()?;
-        let correction =
-            CalibrationVector::from_row_slice(&[0.6, -0.4, 0.2, -0.3, 0.4, -0.5, -1.0, 2.0]);
-        let point = Point3::new(0.8, -0.5, 1.3);
-        let observation = Observation {
-            frame: 0,
-            pixels: [
-                Some(Point2f::new(565.0, 86.0)),
-                Some(Point2f::new(553.0, 87.0)),
-            ],
-            pixel_sigma: [1.0; 2],
-            gray: [128; 2],
-        };
-        let projection = Projection::new(&calibration, correction, true);
-        let (_, point_jacobian, calibration_jacobian) =
-            projection.reprojection::<true>(point, &observation);
-        let epsilon = 1e-6;
-        for axis in 0..3 {
-            let mut delta = Vector3::zeros();
-            delta[axis] = epsilon;
-            let plus = projection
-                .reprojection::<false>(point + delta, &observation)
-                .0;
-            let minus = projection
-                .reprojection::<false>(point - delta, &observation)
-                .0;
-            let derivative = (plus - minus) / (2.0 * epsilon);
-            assert!((derivative - point_jacobian.column(axis)).norm() < 1e-6);
-        }
-        for parameter in 0..8 {
-            let mut delta = CalibrationVector::zeros();
-            delta[parameter] = epsilon;
-            let error = |correction| {
-                Projection::new(&calibration, correction, true)
-                    .reprojection::<false>(point, &observation)
-                    .0
-            };
-            let derivative =
-                (error(correction + delta) - error(correction - delta)) / (2.0 * epsilon);
-            assert!((derivative - calibration_jacobian.column(parameter)).norm() < 1e-6);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn recovers_distinct_radial_coefficients() -> Result<()> {
-        let mut calibration = test_calibration()?;
-        for camera in [&mut calibration.left, &mut calibration.right] {
-            camera.fx = 270.0;
-            camera.fy = 270.0;
-        }
-        let expected = [-0.0018, 0.0024];
-        let true_poses: Vec<_> = (0..12)
-            .map(|frame| {
-                let angle = f64::from(frame) * 0.6;
-                Pose::from_parts(
-                    Translation3::new(0.13 * angle.sin(), 0.09 * angle.cos(), 0.03 * angle),
-                    UnitQuaternion::from_euler_angles(
-                        0.13 * angle.cos(),
-                        -0.26 * angle.sin(),
-                        0.17 * angle.sin(),
-                    ),
-                )
-            })
-            .collect();
-        let mut poses = true_poses.iter().copied().map(Some).collect::<Vec<_>>();
-        let mut landmarks = (0..1100)
-            .map(|id| {
-                let depth = 0.85 + f64::from(id % 19) * 0.06;
-                let world = Point3::new(
-                    depth * (f64::from(id % 37) * 0.06 - 1.08),
-                    depth * (f64::from(id % 29) * 0.06 - 0.84),
-                    depth,
-                );
-                let observations = true_poses
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(frame, pose)| {
-                        let local = pose.inverse() * world;
-                        let pixels = std::array::from_fn(|side| {
-                            let x = (local.x - side as f64 * 0.05) / local.z;
-                            let y = local.y / local.z;
-                            let radial = 1.0 + expected[side] * (x * x + y * y);
-                            let u = 320.0 + 270.0 * x * radial;
-                            let v = 240.0 + 270.0 * y * radial;
-                            ((0.0..640.0).contains(&u) && (0.0..480.0).contains(&v))
-                                .then_some(Point2f::new(u as f32, v as f32))
-                        });
-                        pixels.iter().any(Option::is_some).then_some(Observation {
-                            frame,
-                            pixels,
-                            pixel_sigma: [0.4; 2],
-                            gray: [128; 2],
-                        })
-                    })
-                    .collect();
-                Landmark {
-                    world,
-                    gray: 0,
-                    observations,
-                }
-            })
-            .collect();
-
-        let fitted = adjust(&calibration, &mut poses, &mut landmarks, &[], true)?;
-        for (side, (fitted, expected)) in fitted.radial_k1.into_iter().zip(expected).enumerate() {
-            assert!(
-                (fitted - expected).abs() < 3.5e-4,
-                "camera {side}: estimated {fitted:.6}, expected {expected:.6}"
-            );
-        }
         Ok(())
     }
 }

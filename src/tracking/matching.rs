@@ -19,7 +19,7 @@ pub(super) struct Match {
 }
 
 pub(super) const MAX_NEARBY_OFFSET: usize = 15;
-const KEYFRAME_STRIDE: usize = 5;
+pub(super) const KEYFRAME_STRIDE: usize = 5;
 const MIN_PAIR_INLIERS: usize = 12;
 const MAX_TEMPORAL_MATCHES: usize = 256;
 const GEOMETRIC_ERROR: f64 = 2.5;
@@ -109,11 +109,10 @@ fn verify(
             return Ok(Vec::new());
         }
 
-        let max_temporal = std::env::var("VT_MAX_TM").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_TEMPORAL_MATCHES);
-        if matches.len() > max_temporal {
+        if matches.len() > MAX_TEMPORAL_MATCHES {
             matches.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
             // Keep matches spread across the image instead of selecting just one textured area.
-            let tile_cap = (max_temporal / 32).max(8);
+            let tile_cap = (MAX_TEMPORAL_MATCHES / 32).max(8);
             let mut tiles = [[0_usize; 8]; 6];
             matches.retain(|m| {
                 let p = m.pixels[0];
@@ -126,7 +125,7 @@ fn verify(
                 *count += 1;
                 true
             });
-            matches.truncate(max_temporal);
+            matches.truncate(MAX_TEMPORAL_MATCHES);
         }
     }
     Ok(matches)
@@ -172,28 +171,32 @@ impl Graph {
             .zip(batches)
             .map(|(pair, matches)| verify(calibration, pair, matches))
             .collect::<Result<_>>()?;
-        for (&[a, b], mut matches) in pairs.iter().zip(verified) {
-            matches.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
-            for matched in matches {
-                let points = [
-                    self.point(
-                        a,
-                        matched.pixels[0],
-                        matched.pixel_sigma[0],
-                        matched.gray[0],
-                    ),
-                    self.point(
-                        b,
-                        matched.pixels[1],
-                        matched.pixel_sigma[1],
-                        matched.gray[1],
-                    ),
-                ];
-                let rank = f32::from(a / 2 == b / 2) + matched.confidence;
-                self.edges.push(Edge { points, rank });
-            }
+        for (&pair, matches) in pairs.iter().zip(verified) {
+            self.add_verified_pair(pair, matches);
         }
         Ok(())
+    }
+
+    pub fn add_verified_pair(&mut self, [a, b]: [usize; 2], mut matches: Vec<Match>) {
+        matches.sort_unstable_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        for matched in matches {
+            let points = [
+                self.point(
+                    a,
+                    matched.pixels[0],
+                    matched.pixel_sigma[0],
+                    matched.gray[0],
+                ),
+                self.point(
+                    b,
+                    matched.pixels[1],
+                    matched.pixel_sigma[1],
+                    matched.gray[1],
+                ),
+            ];
+            let rank = f32::from(a / 2 == b / 2) + matched.confidence;
+            self.edges.push(Edge { points, rank });
+        }
     }
 
     fn point(&mut self, image: usize, pixel: Point2f, pixel_sigma: f64, gray: u8) -> usize {
